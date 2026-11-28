@@ -52,6 +52,7 @@ from wifit3.campaigns.wps.registrar import PinResult
 from wifit3.crack.handshake import handshake_uncrackable_label
 from wifit3.dot11.chan import is_dfs_channel
 from wifit3.dot11.pmf import PmfPosture
+from wifit3.errors import SetChannelError
 from wifit3.models import CREDENTIAL_NAMES, AccessPoint, IdSource
 from wifit3.models.access_point import eap_only, no_passphrase
 from wifit3.persist.ap_state import Key, PasswordStatus, epoch_sort_key
@@ -61,8 +62,9 @@ from wifit3.ui import focus_model as fm, pmkid_log
 from wifit3.ui.capture_log import DECLOAK_METHOD_LABELS, saved_psk_chip, short_sta
 from wifit3.ui.eapol_aggregate import EapolAggregator
 from wifit3.ui.encryption_format import psk_capture_supported, wep_key_hex_and_ascii
+from wifit3.ui.modals.nickname import NicknameModal
 from wifit3.ui.screens.focus_v2.eviltwin_modal import EvilTwinInputModal, _can_host
-from wifit3.ui.screens.vault_item import key_text
+from wifit3.ui.screens.vault.key_row import key_text
 from wifit3.ui.vault.global_tracker import GlobalJobTracker
 from wifit3.watchers.ap_watcher import (
     ApDecloaked, ApEvent, EapolFrameSeen, HandshakeCaptured, PmkidCaptured,
@@ -156,14 +158,15 @@ class FocusViewV2(Screen):
     # Attack hotkeys come from the campaign registry
     BINDINGS = [
         Binding("escape", "go_back", "Back", show=True),
-        Binding("d", "deauth_all", "Deauth", show=True),
+        Binding("q", "app.quit", "Quit", show=True),
         *[Binding(cls.hotkey[0], f"campaign('{cls.key}')", cls.hotkey[1], show=True)
           for cls in fm.BUTTON_CAMPAIGNS if cls.hotkey],
         Binding("c", "campaign('chop')", "ChopChop", show=True),
         Binding("w", "wps_pbc_mode", "WPS PBC", show=True),
+        Binding("d", "deauth_all", "Deauth", show=True),
+        Binding("n", "set_nickname", "Nickname", show=True),
         Binding("s", "silence", "Silence", show=True),
         Binding("s", "unsilence", "unSilence", show=True),
-        Binding("q", "app.quit", "Quit", show=True),
     ]
 
     _DEAUTH_SEL_ROUNDS = 10
@@ -362,15 +365,7 @@ class FocusViewV2(Screen):
 
     async def _tune_to_target(self, array, ap: AccessPoint) -> None:
         await array.stop_hopping()
-        try:
-            ok = await array.set_channel(ap.channel, scan=False)
-        except Exception:
-            logger.exception("Focus v2 channel tune failed")
-            ok = False
-        if ok:
-            self._log(f"Tuned to [cyan]channel {ap.channel}[/cyan]")
-        else:
-            self._log(f"[yellow]Tried to tune to channel {ap.channel}[/yellow]")
+        await self._tune_array_to(array, ap.channel)
 
     async def _repin_to_target(self, array, target: AccessPoint) -> None:
         await array.stop_hopping()
@@ -378,8 +373,24 @@ class FocusViewV2(Screen):
         # Not while a campaign runs: it owns its cards' channels (EvilTwin's twin sits off-target).
         if self._any_campaign_active():
             return
-        ok = await array.set_channel(target.channel, scan=False)
-        logger.info("[FOCUS] re-pin: bssid=%s ch=%s -> %s", target.bssid, target.channel, ok)
+        await self._tune_array_to(array, target.channel)
+
+    async def _tune_array_to(self, array, channel: int) -> None:
+        members_to_tune = []
+        for m in array.members:
+            if channel in m.supported_channels and m.current_channel != channel:
+                members_to_tune.append(m)
+        try:
+            await array.set_channel(channel, scan=False)
+        except SetChannelError:
+            self._log(f"[red]No device could tune to channel {channel}; go back to Scanner to retune[/red]")
+            return
+        failed = [m for m in members_to_tune if m.current_channel is None]
+        if failed:
+            names = ", ".join(m.chipset for m in failed)
+            self._log(f"[yellow]{names} failed to tune to channel {channel}[/yellow]")
+        else:
+            self._log(f"Tuned to [cyan]channel {channel}[/cyan]")
 
     def on_resize(self) -> None:
         self._distribute()
@@ -410,13 +421,16 @@ class FocusViewV2(Screen):
             return dict(essid="", bssid="", channel=0, power_dbm=-100, signal=None,
                         wps=False, has_m1=False, probing=False, probe_disabled=False,
                         identity="", identity_details=None)
-        if ap.ssid:
-            essid = fm.truncate_ssid(ap.ssid)
+        if ap.ssid_displayable:
+            essid = fm.truncate_ssid(ap.ssid_displayable)
         else:
             essid = "‹hidden›"
             guessid = self.app.guessid(ap)
             if guessid:
                 essid = f"{fm.truncate_ssid(guessid)}?"
+        nickname = Config.nickname(ap.bssid)
+        if nickname:
+            essid = fm.truncate_ssid(f"{nickname} ({essid})")
         rate, _ = fm.beacon_rate(ap, self._beacon_samples, time.time())
         return dict(essid=essid, bssid=ap.bssid, channel=ap.channel,
                     power_dbm=ap.signal, signal=rate,
@@ -501,7 +515,7 @@ class FocusViewV2(Screen):
             if running:
                 btn.label, btn.variant, btn.disabled, reason = cls.run_label, cls.run_variant, False, ""
             else:
-                reason = fm.campaign_blocked(cls, ap)
+                reason = fm.campaign_blocked(cls, ap, self.app.array)
                 btn.label, btn.variant = Content(cls.button_label(ap)), cls.idle_variant
                 btn.disabled = reason is not None
             if probing and not running:
@@ -532,7 +546,7 @@ class FocusViewV2(Screen):
             btn.variant = "error"
             btn.label = "Stopping…" if stopping else "Stop PBC"
         elif ap.wps_pbc_active:
-            reason = fm.campaign_blocked(WpsPbcCampaign, ap)
+            reason = fm.campaign_blocked(WpsPbcCampaign, ap, self.app.array)
             btn.display = True
             btn.disabled = reason is not None or probing
             btn.variant = "primary"
@@ -560,7 +574,7 @@ class FocusViewV2(Screen):
         else:
             btn.label = "Verify ▾" if len(keys) > 1 else "Verify"
             btn.variant = "success"
-            reason = fm.campaign_blocked(VerifyCampaign, ap)
+            reason = fm.campaign_blocked(VerifyCampaign, ap, self.app.array)
             if probing:
                 reason = "Disabled while probing"
             btn.disabled = reason is not None or current is not None
@@ -606,8 +620,8 @@ class FocusViewV2(Screen):
         # Log initial "target acquired"
         enc = fm.encryption_chip(ap)
         guessid = self.app.guessid(ap)
-        if ap.ssid:
-            chip = f"[black bold on cyan] {escape(ap.ssid)} [/black bold on cyan]"
+        if ap.ssid_displayable:
+            chip = f"[black bold on cyan] {escape(ap.ssid_displayable)} [/black bold on cyan]"
             self._log(f"[bold]Target acquired:[/bold] {chip}")
         elif guessid:
             self._log("[bold]Target acquired:[/bold] "
@@ -731,7 +745,7 @@ class FocusViewV2(Screen):
         self.query_one("#router", RouterEndpoint).update(**self._router_values())
         clients = self.query_one("#clients", ClientsList)
         clients.sync(self._client_list())
-        clients.set_deauth_enabled(not fm.deauth_blocked(ap))
+        clients.set_deauth_enabled(not fm.deauth_blocked(ap, self.app.array))
         self.refresh_buttons()
         self._balance_status()
         self._sync_bindings()
@@ -885,9 +899,12 @@ class FocusViewV2(Screen):
                 self._log(treelog.leaf(_save_line(result)))
         elif isinstance(ev, ApDecloaked):
             method_label = DECLOAK_METHOD_LABELS.get(ev.method or "", ev.method or "?")
+            ssid = ev.ssid
+            if self._target_ap is not None:
+                ssid = self._target_ap.ssid_displayable
             self._log(
                 f"[bold]Decloaked[/bold] [cyan]{escape(ev.bssid)}[/cyan] → "
-                f"[green]{escape(ev.ssid or '')}[/green] "
+                f"[green]{escape(ssid or '')}[/green] "
                 f"[dim]via {method_label}[/dim]"
             )
 
@@ -977,7 +994,7 @@ class FocusViewV2(Screen):
         if iface is None:
             self._log(treelog.leaf_fail(f"no interface can probe CH {ap.channel}"))
             return
-        label = escape(ap.ssid or ap.bssid)
+        label = escape(ap.ssid_displayable or ap.bssid)
         self._log(treelog.header(
             f"[bold]Identity probe[/bold] on [cyan]{label}[/cyan] [dim](CH {ap.channel})[/dim]"
         ))
@@ -1057,11 +1074,11 @@ class FocusViewV2(Screen):
             active = Campaign.active
             if active is not None and active.key == key and cls.stoppable:
                 return True
-            return None if fm.campaign_blocked(cls, ap) is not None else True
+            return None if fm.campaign_blocked(cls, ap, self.app.array) is not None else True
         if action == "deauth_all":
             if ap is None:
                 return False
-            return None if fm.deauth_blocked(ap) else True
+            return None if fm.deauth_blocked(ap, self.app.array) else True
         if action == "silence":
             return False if (ap is not None and Config.is_silenced(ap.bssid)) else True
         if action == "unsilence":
@@ -1080,12 +1097,12 @@ class FocusViewV2(Screen):
             def _disabled(cls) -> bool:
                 if active is not None and active.key == cls.key and cls.stoppable:
                     return False
-                return fm.campaign_blocked(cls, ap) is not None
+                return fm.campaign_blocked(cls, ap, self.app.array) is not None
 
             btn_sig = tuple((cls.key, cls.visible(ap), True if probing else _disabled(cls))
                             for cls in fm.BUTTON_CAMPAIGNS)
             sig = (btn_sig,
-                   True if probing else fm.deauth_blocked(ap),
+                   True if probing else fm.deauth_blocked(ap, self.app.array),
                    Config.is_silenced(ap.bssid),
                    probing)
         if sig != self._binding_sig:
@@ -1123,6 +1140,11 @@ class FocusViewV2(Screen):
 
     def action_unsilence(self) -> None:
         self._toggle_silence()
+
+    def action_set_nickname(self) -> None:
+        if self._target_ap is None:
+            return
+        self.app.push_screen(NicknameModal(self._target_ap.ssid, self._target_ap.bssid))
 
     def _toggle_silence(self) -> None:
         """Flip the focused AP's silenced state (campaigns off, handshakes/PMKIDs ignored)."""
@@ -1266,13 +1288,13 @@ class FocusViewV2(Screen):
         if not ap or not array:
             self._log("[red]✗ No target / interface. Aborting PMKID harvest.[/red]")
             return
-        self._log(pmkid_log.header(escape(ap.ssid or ap.bssid)))
+        self._log(pmkid_log.header(escape(ap.ssid_displayable or ap.bssid)))
         self._controls.start(PmkidHarvestAttack, array, ap,
                              log=lambda m: self._log(treelog.branch(m)))
 
     def _finish_decloak(self, camp) -> None:
         if camp.revealed:
-            self._log(treelog.leaf_ok(f"revealed [bold]{escape(camp.revealed)}[/bold]"))
+            self._log(treelog.leaf_ok(f"revealed [bold]{escape(camp.ap.ssid_displayable or camp.revealed)}[/bold]"))
             if Config.remember_decloak(camp.ap.bssid, camp.revealed):
                 self.app.persist_config()
         else:
@@ -1288,7 +1310,7 @@ class FocusViewV2(Screen):
             chip = saved_psk_chip(result.matches_saved_psk) if result is not None else None
             self._emit_lines(pmkid_log.verdict_success(hint, chip))
             # Detector skips forged MACs, so toast the active-harvest win here too.
-            name = camp.target.ssid or camp.target.bssid
+            name = camp.target.ssid_displayable or camp.target.bssid
             body = (f"[bold]{escape(name)}[/bold] on channel [bold]{camp.target.channel}[/bold] "
                     f"[dim bold](BSSID: {escape(camp.target.bssid)})[/dim bold]")
             self.notify(body, title="PMKID captured (M1)", timeout=6)
@@ -1313,7 +1335,7 @@ class FocusViewV2(Screen):
         if not ap or not array:
             self._log("[red]✗ No target / interface. Aborting Deauth.[/red]")
             return
-        self._log(f"[bold]Deauth[/bold] of [bold]{escape(ap.ssid or ap.bssid)}[/bold]: "
+        self._log(f"[bold]Deauth[/bold] of [bold]{escape(ap.ssid_displayable or ap.bssid)}[/bold]: "
                   "forcing a re-handshake")
         self._controls.start(DeauthCampaign, array, ap, log=self._log)
 
@@ -1367,7 +1389,7 @@ class FocusViewV2(Screen):
         if started is None:
             return
         self._log(f"[bold cyan]EvilTwin[/bold cyan] of [bold cyan]"
-                  f"{escape(ap.ssid or ap.bssid)}[/bold cyan] active on ch {evil_input.twin_channel}"
+                  f"{escape(ap.ssid_displayable or ap.bssid)}[/bold cyan] active on ch {evil_input.twin_channel}"
                   f" [dim]({evil_input.twin_bssid})[/dim]")
         self._log(treelog.branch(f"[italic]punting clients[/italic] [dim]on[/dim] ch {ap.channel}"))
         self._log(treelog.leaf("[dim]waiting for clients to auth…[/dim]"))
@@ -1460,7 +1482,7 @@ class FocusViewV2(Screen):
 
     def _launch_wps_pin(self, ap, array) -> None:
         try:
-            name = escape(ap.ssid or ap.bssid)
+            name = escape(ap.ssid_displayable or ap.bssid)
             self._log(f"[bold]WPS PIN brute[/bold] started on [bold cyan]{name}[/bold cyan]")
             self._controls.start(WpsCampaign, array, ap,
                                  log=lambda m: self._log(treelog.branch(m)))
@@ -1470,7 +1492,7 @@ class FocusViewV2(Screen):
 
     def _finish_wps(self, camp) -> None:
         """Reap a finished WPS PIN sweep: log/save the found PIN, else the give-up reason."""
-        ssid = escape(camp.target.ssid or camp.bssid)
+        ssid = escape(camp.target.ssid_displayable or camp.bssid)
         if camp.state.found_pin is not None:
             camp.target.wps_pin = camp.state.found_pin
             camp.target.wps_pin_psk = camp.state.found_psk
