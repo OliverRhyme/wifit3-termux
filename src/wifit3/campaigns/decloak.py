@@ -25,6 +25,7 @@ from wifit3.id.ssid import strip_suffix
 from wifit3.models import AccessPoint
 from wifit3.persist.config import Config
 from wifit3.wlan.array import WlanArray
+from wifit3.wlan.interface import WlanInterface
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +102,6 @@ class DecloakCampaign(Campaign):
 
     button_id = "btn-decloak"
     key = "decloak"
-    hotkey = ("h", "Decloak")
     idle_label = "Decloak"
     run_label = "Stop Decloak"
 
@@ -143,65 +143,44 @@ class DecloakCampaign(Campaign):
         if not self.candidate_ssids:
             self._log("no named sibling to guess from")
             return
-        if self.iface is None:
-            self._log(f"no card can reach channel {self.ap.channel}")
-            return
         if len(self.candidate_ssids) == 1:
             self._log(f"trying '{self.candidate_ssids[0]}'")
         else:
             self._log(f"guessing from '{self.sibling_ssid}'")
-        async with self.array.claim(self.iface):
-            if self.iface.current_channel != self.ap.channel:
-                await self.iface.set_channel(self.ap.channel)
-            await self._adopt_acking_mac()
-            try:
-                for enabled, method in ((self.use_directed_probe, self._probe_directed),
-                                        (self.use_broadcast_probe, self._probe_broadcast),
-                                        (self.use_authassoc_probe, self._claim_candidates)):
-                    if self.stopped or self.revealed is not None:
-                        break
-                    if enabled:
-                        self.revealed = await method()
-            finally:
-                await self.iface.clear_fake_mac()
+        lease = self.array.lease(channel=self.ap.channel, fake_mac=True, bssid=self.bssid_bytes)
+        async with lease as iface:
+            self.source_mac = str_to_mac(lease.active_monitor_mac)
+            logger.info("[DECLOAK] %s: sweeping %d candidate(s) as STA %s", self.ap.bssid,
+                        len(self.candidate_ssids), mac_to_str(self.source_mac))
+            for enabled, method in ((self.use_directed_probe, self._probe_directed),
+                                    (self.use_broadcast_probe, self._probe_broadcast),
+                                    (self.use_authassoc_probe, self._claim_candidates)):
+                if self.stopped or self.revealed is not None:
+                    break
+                if enabled:
+                    self.revealed = await method(iface)
         if self.revealed is None and not self.stopped:
             logger.info("[DECLOAK] %s: no candidate matched", self.ap.bssid)
 
-    async def _adopt_acking_mac(self) -> None:
-        """Take the MAC the card will HW-ACK as our STA identity. Without it a MediaTek
-        card retransmits each probe ~12 times and the AP retransmits every reply."""
-        assumed = await self.iface.set_fake_mac(self.source_mac, self.ap.bssid)
-        if assumed is None:
-            logger.info("[DECLOAK] %s has no active monitor; replies go unACKed",
-                        self.ap.bssid)
-        else:
-            self.source_mac = str_to_mac(assumed)
-        self.array.register_forged_mac(self.source_mac)
-        logger.info("[DECLOAK] %s: sweeping %d candidate(s) as STA %s", self.ap.bssid,
-                    len(self.candidate_ssids), mac_to_str(self.source_mac))
-
-    async def teardown(self) -> None:
-        self.array.unregister_own_mac(self.source_mac)
-
     # ----- probes ------------------------------------------------------------
 
-    async def _probe_directed(self) -> Optional[str]:
+    async def _probe_directed(self, iface: WlanInterface) -> Optional[str]:
         """Addr1 and Addr3 both the BSSID: the AP ACKs it, so the card stops at one copy
         and an unanswered probe is the AP declining rather than a lost frame."""
-        return await self._sweep_probes(self.bssid_bytes, "directed")
+        return await self._sweep_probes(iface, self.bssid_bytes, "directed")
 
-    async def _probe_broadcast(self) -> Optional[str]:
+    async def _probe_broadcast(self, iface: WlanInterface) -> Optional[str]:
         """Addr1 and Addr3 both broadcast. Group-addressed, so never ACKed and never
         retried; some radios answer only this shape."""
-        return await self._sweep_probes(BROADCAST_MAC, "broadcast")
+        return await self._sweep_probes(iface, BROADCAST_MAC, "broadcast")
 
-    async def _sweep_probes(self, addressee: bytes, method: str) -> Optional[str]:
+    async def _sweep_probes(self, iface: WlanInterface, addressee: bytes, method: str) -> Optional[str]:
         before = self.ap.ssid
         for ssid in self.candidate_ssids:
             if self.stopped:
                 return None
             logger.debug("[DECLOAK] %s: %s probe for %r", self.ap.bssid, method, ssid)
-            await self.iface.send_no_wait(
+            await iface.send_no_wait(
                 probe_req(addressee, self.source_mac, ssid, channel=self.ap.channel)
             )
             self.sent += 1
@@ -223,12 +202,12 @@ class DecloakCampaign(Campaign):
 
     # ----- associations ------------------------------------------------------
 
-    async def _claim_candidates(self) -> Optional[str]:
+    async def _claim_candidates(self, iface: WlanInterface) -> Optional[str]:
         """Authenticate, check the AP refuses an invented SSID, then claim each candidate."""
         logger.info("[DECLOAK] associating through %d candidate(s)",
                     len(self.candidate_ssids))
         association = Association(
-            self.iface, self.ap.bssid, b"", self.ap.channel, our_mac=self.source_mac,
+            iface, self.ap.bssid, b"", self.ap, our_mac=self.source_mac,
             auth_timeout=AUTH_TIMEOUT_S, assoc_timeout=ASSOC_TIMEOUT_S,
             assoc_trailer_ies=self.ap.rsn_ie or b"",
             should_stop=lambda: self.stopped, beacon_frame=self.ap.last_beacon_frame,
@@ -251,7 +230,7 @@ class DecloakCampaign(Campaign):
             return await self._claim_each(association)
         finally:
             association.stop()
-            await self._announce_leaving()
+            await self._announce_leaving(iface)
 
     async def _claim_each(self, association: Association) -> Optional[str]:
         """Claim each candidate in turn; the one the AP accepts is the AP's own SSID."""
@@ -273,9 +252,9 @@ class DecloakCampaign(Campaign):
                 return ssid
         return None
 
-    async def _announce_leaving(self) -> None:
+    async def _announce_leaving(self, iface: WlanInterface) -> None:
         try:
-            await self.iface.send_no_wait(
+            await iface.send_no_wait(
                 build_client_leaving(self.bssid_bytes, self.source_mac)
             )
         except Exception:
@@ -287,7 +266,6 @@ class KnownDecloakCampaign(DecloakCampaign):
 
     button_id = "btn-known-decloak"
     key = "known_decloak"
-    hotkey = None
     idle_variant = "success"
 
     @classmethod

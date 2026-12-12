@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Dict, List, Optional, Set
 
+from wifit3.dot11.ie import ChannelSwitchAnnouncement
 from wifit3.dot11.pmf import PmfPosture
 from wifit3.dot11.rsn import AKM_OWE, ENTERPRISE_AKM_SUITES
 from wifit3.text import displayable_ssid
@@ -82,6 +83,7 @@ class AccessPoint:
     pmf_capable: bool = False
     pmf_required: bool = False
     beacon_protection: bool = False
+    channel_switch: Optional[ChannelSwitchAnnouncement] = None   # from the latest beacon / probe response
     # Passively observed EAP method Type numbers (EAPOL-Type-0), aggregated across clients.
     observed_eap_methods: Set[int] = field(default_factory=set)
 
@@ -98,8 +100,9 @@ class AccessPoint:
     # DevPwId 0x0004, a Push-Button walk window). Drives wps_pbc_active.
     wps_selected_registrar: bool = False
 
-    # Most recent raw beacon bytes.
+    # Most recent raw beacon bytes, and the monotonic clock when it arrived.
     last_beacon_frame: Optional[bytes] = None
+    last_beacon_time: float = 0
 
     # Raw RSN IE bytes (tag 48, incl. the 2-byte tag header) as advertised in the AP's beacons.
     rsn_ie: Optional[bytes] = None

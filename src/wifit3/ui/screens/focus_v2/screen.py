@@ -38,7 +38,7 @@ from wifit3.campaigns import treelog
 from wifit3.campaigns.campaign import Campaign
 from wifit3.campaigns.pmkid import PmkidHarvestAttack
 from wifit3.campaigns.wep import WepCampaign
-from wifit3.campaigns.deauth import DeauthCampaign
+from wifit3.campaigns.deauth import DeauthBroadcastOnce, DeauthCampaign, DeauthClientOnce
 from wifit3.campaigns.decloak import DecloakCampaign, DecloakInput, KnownDecloakCampaign
 from wifit3.campaigns.eviltwin import EvilTwinCampaign, EvilTwinInput
 from wifit3.campaigns.pbc import WpsPbcCampaign
@@ -65,9 +65,10 @@ from wifit3.ui.encryption_format import psk_capture_supported, wep_key_hex_and_a
 from wifit3.ui.modals.nickname import NicknameModal
 from wifit3.ui.screens.focus_v2.eviltwin_modal import EvilTwinInputModal, _can_host
 from wifit3.ui.screens.vault.key_row import key_text
+from wifit3.ui.toasts import TOAST_TIMEOUT_S
 from wifit3.ui.vault.global_tracker import GlobalJobTracker
 from wifit3.watchers.ap_watcher import (
-    ApDecloaked, ApEvent, EapolFrameSeen, HandshakeCaptured, PmkidCaptured,
+    ApDecloaked, ApEvent, ChannelSwitchAnnounced, EapolFrameSeen, HandshakeCaptured, PmkidCaptured,
 )
 
 from .campaign_controls import CampaignControls
@@ -155,22 +156,20 @@ class FocusViewV2(Screen):
     ]
     VERTICAL_BREAKPOINTS = [(0, "-compact-height"), (32, "-short"), (36, "-tall")]
 
-    # Attack hotkeys come from the campaign registry
     BINDINGS = [
         Binding("escape", "go_back", "Back", show=True),
-        Binding("q", "app.quit", "Quit", show=True),
-        *[Binding(cls.hotkey[0], f"campaign('{cls.key}')", cls.hotkey[1], show=True)
-          for cls in fm.BUTTON_CAMPAIGNS if cls.hotkey],
+        Binding("r", "campaign('wep')", "Replay", show=True),
         Binding("c", "campaign('chop')", "ChopChop", show=True),
-        Binding("w", "wps_pbc_mode", "WPS PBC", show=True),
+        Binding("h", "campaign('decloak')", "Decloak", show=True),
+        Binding("p", "campaign('pmkid')", "PMKID", show=True),
         Binding("d", "deauth_all", "Deauth", show=True),
+        Binding("D", "campaign('deauth')", "AutoDeauth", show=True),
+        Binding("i", "campaign('wps')", "WPS PIN", show=True),
+        Binding("w", "wps_pbc_mode", "WPS PBC", show=True),
         Binding("n", "set_nickname", "Nickname", show=True),
         Binding("s", "silence", "Silence", show=True),
         Binding("s", "unsilence", "unSilence", show=True),
     ]
-
-    _DEAUTH_SEL_ROUNDS = 10
-    _DEAUTH_BCAST_COUNT = 20
 
     CSS = """
     FocusViewV2 { layout: vertical; background: $surface; overflow: hidden; }
@@ -246,6 +245,7 @@ class FocusViewV2(Screen):
     }
     #ap-identity.identity-known { text-style: underline; color: $secondary; }
     #ap-identity:focus { text-style: bold reverse; }
+    TxDevicePicker:focus #card-chipset { background: $secondary; }
     #ap-probe {
         width: 4; height: 1; min-width: 0; border: none; margin: 0; padding: 0;
         background: transparent;
@@ -373,7 +373,12 @@ class FocusViewV2(Screen):
         # Not while a campaign runs: it owns its cards' channels (EvilTwin's twin sits off-target).
         if self._any_campaign_active():
             return
-        await self._tune_array_to(array, target.channel)
+        needs_tune = False
+        for m in array.members:
+            if target.channel in m.supported_channels and m.current_channel != target.channel:
+                needs_tune = True
+        if needs_tune:
+            await self._tune_array_to(array, target.channel)
 
     async def _tune_array_to(self, array, channel: int) -> None:
         members_to_tune = []
@@ -475,15 +480,13 @@ class FocusViewV2(Screen):
 
     def _sync_card(self) -> None:
         """Refresh the card endpoint (picker + art) from the live pool, polled because WlanArray has
-        no arrival callback. The shown card is the TX card: the campaign's locked one, else
-        select_iface's pick for this target."""
+        no arrival callback. The shown card is the TX card: select_iface's pick for this target, the
+        same one lease() takes (the picker is locked while a campaign runs)."""
         array = self.app.array
         members = array.members if array else []
         active = Campaign.active
         ap = self.app.target_ap
-        if active is not None:
-            primary = active.iface
-        elif ap is not None and array is not None:
+        if ap is not None and array is not None:
             primary = array.select_iface(ap.channel)
         else:
             primary = None
@@ -868,8 +871,21 @@ class FocusViewV2(Screen):
             hint = _save_line(result) if result is not None else None
             chip = saved_psk_chip(result.matches_saved_psk) if result is not None else None
             self._emit_lines(self._eapol_agg.on_handshake(ev, save_hint=hint, psk_chip=chip))
+        elif isinstance(ev, ChannelSwitchAnnounced):
+            self._on_channel_switch_announced(ev)
         else:
             self._log_capture_event(ev)
+
+    def _on_channel_switch_announced(self, ev: ChannelSwitchAnnounced) -> None:
+        array = self.app.array
+        if array is None or isinstance(Campaign.active, (EvilTwinCampaign, DeauthCampaign)):
+            return    # both spoof CSA as the target
+        title = "Channel Switch Announcement"
+        name = f"[bold cyan]{escape(ev.ssid or ev.bssid)}[/bold cyan]"
+        switch = f"{name} ([cyan]channel {ev.channel}[/cyan] → [cyan]{ev.new_channel}[/cyan])"
+        self._log(f"[bold]{title}:[/bold] {switch}")
+        self.notify(switch, title=title, timeout=TOAST_TIMEOUT_S)
+        self.run_worker(self._tune_array_to(array, ev.new_channel), group="tune", exclusive=True)
 
     def _flush_eapol_bursts(self, ap) -> None:
         # Label real-but-uncrackable bursts.
@@ -937,7 +953,7 @@ class FocusViewV2(Screen):
         if bid == "back":
             await self.action_go_back()
         elif bid == "deauth-all":
-            self.run_worker(self._run_deauth_broadcast(), exclusive=True)
+            self._start_deauth_broadcast()
         elif bid == "btn-deauth":
             self._toggle_deauth()
         elif bid == "btn-pmkid":
@@ -960,7 +976,8 @@ class FocusViewV2(Screen):
             self._verify_pressed(event.button)
 
     def on_client_widget_deauth_requested(self, event: ClientWidget.DeauthRequested) -> None:
-        self.run_worker(self._run_deauth_selected(event.mac), exclusive=True)
+        self.run_worker(DeauthClientOnce(self.app.array, self._target_ap, event.mac, log=self._log).run(),
+                        exclusive=True)
 
     def on_client_widget_fingerprint_clicked(self, event: ClientWidget.FingerprintClicked) -> None:
         self.app.push_screen(FingerprintModal(event.mac, event.fingerprint, offset=event.offset))
@@ -990,25 +1007,20 @@ class FocusViewV2(Screen):
         if not array:
             self._log(treelog.leaf_fail("no active interface"))
             return
-        iface = array.select_iface(ap.channel)
-        if iface is None:
-            self._log(treelog.leaf_fail(f"no interface can probe CH {ap.channel}"))
-            return
         label = escape(ap.ssid_displayable or ap.bssid)
         self._log(treelog.header(
             f"[bold]Identity probe[/bold] on [cyan]{label}[/cyan] [dim](CH {ap.channel})[/dim]"
         ))
         try:
-            async with array.claim(iface):
-                self._log_wps_implementation(await probe_wps_implementation(iface, ap))
-                result = await probe_ap(iface, ap)
-                if result.ok:
-                    self._log(treelog.leaf_ok(f"probe matched: [bold]{escape(ap.identity.summary)}[/bold]"))
-                    self._log_identity_details(ap)
-                else:
-                    self._log(treelog.leaf_fail(
-                        f"identity probe failed [dim]({escape(result.detail or 'no detail')})[/dim]"
-                    ))
+            self._log_wps_implementation(await probe_wps_implementation(array, ap))
+            result = await probe_ap(array, ap)
+            if result.ok:
+                self._log(treelog.leaf_ok(f"probe matched: [bold]{escape(ap.identity.summary)}[/bold]"))
+                self._log_identity_details(ap)
+            else:
+                self._log(treelog.leaf_fail(
+                    f"identity probe failed [dim]({escape(result.detail or 'no detail')})[/dim]"
+                ))
         except asyncio.CancelledError:
             self._log(treelog.leaf_fail("identity probe cancelled"))
             raise
@@ -1118,7 +1130,7 @@ class FocusViewV2(Screen):
 
     def action_deauth_all(self) -> None:
         """'d': one-shot broadcast deauth, matching the client-panel button."""
-        self.run_worker(self._run_deauth_broadcast(), exclusive=True)
+        self._start_deauth_broadcast()
 
     def action_wps_pbc_mode(self) -> None:
         """'w': toggle the shared WPS PBC auto-invade."""
@@ -1169,52 +1181,9 @@ class FocusViewV2(Screen):
 
     # ----- deauth ------------------------------------------------------------
 
-    async def _run_deauth_broadcast(self) -> None:
-        """Worker: broadcast-deauth every station associated with the focused AP."""
-        ap = self._target_ap
-        array = self.app.array
-        card = array.select_iface(ap.channel) if (ap and array) else None
-        if not ap or card is None:
-            self._log("[red]✗ No target / no card on this channel. Aborting Broadcast.[/red]")
-            return
-        self._log("[bold]Broadcast de-auth: all clients[/bold]")
-        try:
-            sent = await card.deauth_broadcast(ap.bssid, count=self._DEAUTH_BCAST_COUNT)
-        except Exception as exc:
-            logger.exception("Broadcast deauth crashed")
-            self._log(treelog.leaf_fail(f"Broadcast failed: {escape(str(exc))}"))
-            return
-        # Broadcast frames are never ACKed: a neutral leaf (no green ✓).
-        self._log(treelog.leaf(f"sent {sent} de-auth frames [dim](AP→broadcast)[/dim]"))
-
-    async def _run_deauth_selected(self, mac: str) -> None:
-        """Worker: deauth a specific client (the inline ✕ that was clicked)."""
-        ap = self._target_ap
-        array = self.app.array
-        card = array.select_iface(ap.channel) if (ap and array) else None
-        if not ap or card is None:
-            self._log("[red]✗ No target / no card on this channel. Aborting Deauth.[/red]")
-            return
-        self._log(f"[bold]De-authenticating Client {escape(mac)}[/bold]")
-        try:
-            res = await card.deauth_client(ap.bssid, mac, rounds=self._DEAUTH_SEL_ROUNDS)
-        except Exception as exc:
-            logger.exception("Deauth %s crashed", mac)
-            self._log(treelog.leaf_fail(f"Deauth failed: {escape(str(exc))}"))
-            return
-        self._log(treelog.branch(
-            f"sent {res.total_sent} de-auth frames "
-            f"[dim](AP↔Client ×{res.client_sent})[/dim]"))
-        if not res.measured:  # card lacks TX-ACK detection, nothing to confirm
-            self._log(treelog.leaf("[dim]delivery not measured (no TX-ACK on this card)[/dim]"))
-            return
-        detail = f"[dim](client {res.client_acks}/{res.client_sent} · AP {res.ap_acks}/{res.ap_sent})[/dim]"
-        if res.total_acked:
-            self._log(treelog.leaf(
-                f"[bold][cyan]{res.total_acked}[/cyan]/{res.total_sent} de-auths ACK'd[/bold] {detail}"))
-        else:
-            self._log(treelog.leaf(
-                f"[bold][red]0[/red]/{res.total_sent} de-auths ACK'd[/bold] [dim](silent AP & client)[/dim]"))
+    def _start_deauth_broadcast(self) -> None:
+        self.run_worker(DeauthBroadcastOnce(self.app.array, self._target_ap, log=self._log).run(),
+                        exclusive=True)
 
     # ----- PMKID -------------------------------------------------------------
 
@@ -1463,22 +1432,8 @@ class FocusViewV2(Screen):
         if cur is not None and cur.key == "wps":
             self._controls.request_stop()
         else:
-            self._start_wps_pin()
+            self._launch_wps_pin(self._target_ap, self.app.array)
         self.refresh_buttons()
-
-    def _start_wps_pin(self) -> None:
-        ap = self._target_ap
-        array = self.app.array
-        if not ap or not array:
-            self._log("[red]✗ No target / pool. Cannot start WPS PIN.[/red]")
-            return
-        # Warn when the elected card can't HW-ACK a spoofed MAC (still runs PIN fine, just spammy).
-        card = array.select_iface(ap.channel)
-        if card is not None:
-            warning = card.active_monitor_warning()
-            if isinstance(warning, str):
-                self._log(warning)
-        self._launch_wps_pin(ap, array)
 
     def _launch_wps_pin(self, ap, array) -> None:
         try:

@@ -65,8 +65,8 @@ def device_list_labels(devices) -> list:
 
     labels = []
     for dev, head in zip(devices, heads):
-        brand = " ".join(x for x in (dev.vendor, dev.product_name) if x)
-        body = f"{head.ljust(head_w)} · {brand}" if brand else head
+        names = dev.product_names
+        body = f"{head.ljust(head_w)} · {names}" if names else head
         labels.append(_LEFT_MARGIN + body)
     return labels
 
@@ -146,7 +146,6 @@ class SplashView(Screen):
     """
 
     BINDINGS = [
-        ("q", "app.quit", "Quit"),
         Binding("enter", "enter", "Start", priority=True),
     ]
 

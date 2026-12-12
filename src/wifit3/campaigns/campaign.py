@@ -21,6 +21,9 @@ import asyncio
 import logging
 from typing import Optional
 
+from wifit3.models.access_point import AccessPoint
+from wifit3.wlan.array import WlanArray
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,8 +36,6 @@ class Campaign:
 
     button_id: Optional[str] = None   # the Focus button this campaign owns; None = no button (PBC)
     key: str = ""                     # mutex/registry identity: "wep"/"wps"/"eviltwin"/"pmkid"/"pbc"
-    # Focus footer command: (keycap, short label), or None for no hotkey
-    hotkey: Optional[tuple[str, str]] = None
     stoppable: bool = True            # False = fire-once; button stays disabled, never flips to "Stop X"
     # Button text/variant the Focus screen paints from the registry: idle_* when
     # this campaign is not running, run_* while it owns the radio (the "Stop X").
@@ -43,21 +44,11 @@ class Campaign:
     idle_variant: str = "primary"
     run_variant: str = "error"
 
-    def __init__(self, ap, array):
-        self.ap = ap
-        self.array = array
-        self._iface = None                 # elected radio, resolved lazily by the `iface` property
-        self.stopped = False
+    def __init__(self, ap: AccessPoint, array: WlanArray):
+        self.ap: AccessPoint = ap
+        self.array: WlanArray = array
+        self.stopped: bool = False
         self._task: Optional[asyncio.Task] = None
-
-    @property
-    def iface(self):
-        """The radio this campaign drives, elected from the array on first use: a card that can tune
-        to the target's channel. None when no live card can reach the band, in which case ``_loop``
-        is skipped."""
-        if self._iface is None and self.array is not None:
-            self._iface = self.array.select_iface(self.ap.channel)
-        return self._iface
 
     # ---- lifecycle (framework-owned; subclasses do NOT override) ------------
     def run(self) -> bool:
@@ -73,7 +64,7 @@ class Campaign:
     async def _drive(self) -> None:
         try:
             try:
-                if self.array is not None and self.iface is None:
+                if self.array is not None and self.array.select_iface(self.ap.channel) is None:
                     logger.warning("campaign %r: no card can reach channel %s; aborting",
                                    self.key, self.ap.channel)
                 else:
@@ -131,11 +122,11 @@ class Campaign:
         return False
 
     @classmethod
-    def ineligible_reason(cls, ap) -> Optional[str]:
+    def ineligible_reason(cls, ap: AccessPoint) -> Optional[str]:
         return None
 
     @classmethod
-    def button_label(cls, ap) -> str:
+    def button_label(cls, ap: AccessPoint) -> str:
         """The idle button text for this target."""
         return cls.idle_label
 
@@ -147,6 +138,6 @@ class Campaign:
         """What the card is doing right now. Return None for default/blank."""
         return None
 
-    def status_under_dash(self, array, now: float) -> Optional[list[str]]:
+    def status_under_dash(self, array: WlanArray, now: float) -> Optional[list[str]]:
         """Footer lines under the dashboard. Return None to render default encryption/WPS info."""
         return None

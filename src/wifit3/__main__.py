@@ -80,6 +80,9 @@ def _parser():
 
 def main() -> None:
     """Parse CLI args, then run the headless smoke test or launch the TUI."""
+    import os
+    import sys
+
     from wifit3.host import is_termux
 
     parser = _parser()
@@ -126,6 +129,17 @@ def main() -> None:
         resource_tracker.ensure_running()
     except Exception:
         pass
+
+    # Textual's Linux input thread spins at 100% CPU on stdin EOF. `textual serve` pipes stdin
+    # on purpose and sets TEXTUAL_DRIVER.
+    if not os.environ.get("TEXTUAL_DRIVER"):
+        try:
+            interactive = sys.stdin.isatty()
+        except (AttributeError, OSError, ValueError):
+            interactive = False
+        if not interactive:
+            sys.stderr.write("wifit3: stdin is not a terminal; run wifit3 from a TTY\n")
+            raise SystemExit(2)
 
     WifiteApp(cli_log_level=cli_log_level).run()
 

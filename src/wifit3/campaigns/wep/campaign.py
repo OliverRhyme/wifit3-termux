@@ -27,8 +27,7 @@ from typing import Callable, Optional
 from rich.markup import escape
 
 from wifit3.models import AccessPoint
-from wifit3.dot11 import random_client_mac, str_to_mac
-from wifit3.wlan.lease import SPOOFABLE
+from wifit3.dot11 import str_to_mac
 from wifit3.campaigns.campaign import Campaign
 from wifit3.campaigns.wep.fake_auth import WepFakeAuth
 from wifit3.campaigns.wep.arp_replay import WepArpReplay
@@ -55,7 +54,6 @@ class WepCampaign(Campaign):
 
     button_id = "btn-gen-ivs"
     key = "wep"
-    hotkey = ("r", "Replay")
     idle_label = "ARP Replay"
     run_label = "Stop Replay"
     idle_variant = "success"
@@ -83,7 +81,6 @@ class WepCampaign(Campaign):
         self._log = log_callback or (lambda _m: None)
         self._active = False
         self._lease = None           # campaign-lifetime hold: STA MAC + channel
-        self._own_fallback = None    # STA MAC we registered ourselves on a can't-AM card
 
         self.cracker = PtwCracker()
         self.recovered_key: Optional[bytes] = None
@@ -94,21 +91,9 @@ class WepCampaign(Campaign):
 
         # ChopChop is a "manufacture an ARP seed" sub-mode the user toggles mid-campaign.
         self.chop: Optional[WepChopChop] = None
-
-        self.fake_auth = WepFakeAuth(self.iface, target, log_callback=self._log)
-        self.replay = WepArpReplay(
-            self.iface,
-            target,
-            self.array.wep_store,
-            # Replays are re-addressed to come FROM our associated fake-auth STA.
-            source_mac=self.fake_auth.source_mac,
-            # Only burst while we're actually associated.
-            ensure_associated=self.fake_auth.ensure_associated,
-            # A replay stall asks for an immediate re-auth instead of
-            # discarding the (working) seed.
-            request_reauth=self.fake_auth.request_reauth,
-            log_callback=self._log,
-        )
+        # Built on the leased device once _loop holds the lease.
+        self.fake_auth: Optional[WepFakeAuth] = None
+        self.replay: Optional[WepArpReplay] = None
 
     async def _loop(self) -> None:
         """Hold one lease (STA MAC + channel) for the campaign, then run fake-auth + ARP replay and
@@ -118,21 +103,17 @@ class WepCampaign(Campaign):
             f"[bold green]ARP Replay starting[/bold green] on "
             f"[bold]{escape(self.target.ssid_displayable or '<hidden>')}[/bold]"
         )
-        # The lease enters active monitor (random STA for SPOOFABLE, the card's own for FIXED_MAC),
-        # registers that STA as own and holds it for the whole run. fake-auth, replay and chopchop
-        # share this MAC.
-        self._lease = self.array.lease(channel=self.target.channel, fake_mac=SPOOFABLE,
-                                       bssid=self.target.bssid, iface=self.iface)
+        # The lease registers our STA MAC as own and holds it for the whole run. fake-auth, replay and
+        # chopchop share this MAC.
+        self._lease = self.array.lease(channel=self.target.channel, fake_mac=True,
+                                       bssid=str_to_mac(self.target.bssid))
         await self._lease.acquire()
-        if self._lease.active_monitor_mac:
-            source_mac = str_to_mac(self._lease.active_monitor_mac)
-        else:
-            # A card that can't active-monitor: the lease registered nothing, so pick a random
-            # STA and register it ourselves to keep the own-TX (fixed-IV) drop for the whole replay.
-            source_mac = random_client_mac()
-            self._own_fallback = self.array.register_own_mac(source_mac)
-        self.fake_auth.source_mac = source_mac
-        self.replay.source_mac = source_mac
+        source_mac = str_to_mac(self._lease.active_monitor_mac)
+        self.fake_auth = WepFakeAuth(self._lease.iface, self.target, source_mac=source_mac,
+                                     log_callback=self._log)
+        self.replay = WepArpReplay(self._lease.iface, self.target, self.array.wep_store,
+                                   fake_auth=self.fake_auth, source_mac=source_mac,
+                                   log_callback=self._log)
         self.fake_auth.start()
         self.replay.start()
         # One reusable worker process for the crack search
@@ -185,11 +166,10 @@ class WepCampaign(Campaign):
             self.chop = None
             self._log("[dim]· ChopChop stopped (Generate IVs ended)[/dim]")
         # Stop replay (TX) before releasing the lease that exits active monitor.
-        self.replay.stop()
-        self.fake_auth.stop()
-        if self._own_fallback is not None:
-            self.array.unregister_own_mac(self._own_fallback)
-            self._own_fallback = None
+        if self.replay is not None:
+            self.replay.stop()
+        if self.fake_auth is not None:
+            self.fake_auth.stop()
         if self._lease is not None:
             await self._lease.release()   # exit active monitor + restore channel
             self._lease = None
@@ -203,16 +183,16 @@ class WepCampaign(Campaign):
 
     def start_chop(self) -> None:
         """Switch to ChopChop: pause replay + run WepChopChop."""
-        if not self._active or self.chop is not None:
+        if not self._active or self.replay is None or self.chop is not None:
             return
         self.replay.pause()
         self.chop = WepChopChop(
-            self.iface,
+            self._lease.iface,
             self.target,
             self.array.wep_store,
             source_mac=self.fake_auth.source_mac,
             on_forged_arp=self._on_chop_success,
-            ensure_associated=self.fake_auth.ensure_associated,
+            fake_auth=self.fake_auth,
             log_callback=self._log,
         )
         self.chop.start()
@@ -256,7 +236,7 @@ class WepCampaign(Campaign):
         if self.chop_active:
             action = "Chopping a packet"
         else:
-            state = self.replay.state
+            state = self.replay.state if self.replay is not None else "idle"
             action = {
                 "replaying": "Replaying ARP",
                 "testing": "Testing a packet",

@@ -9,8 +9,9 @@ FINAL-CHECKLIST.md (before calling the port done).
 
 ## What wifit3 needs from a driver
 
-- **Monitor mode only.** No managed mode, no association. Port the STA setup the driver runs before monitor
-  entry when the bring-up goes through it.
+- **Monitor mode only.** No managed mode, no association. Skip the STA setup: bring-up goes straight to the
+  C's monitor entry. If bring-up or RX fails without it, port the part of the STA path it needs: what looks
+  like station code may be vital to bring-up.
 - **20 MHz channels only.** EAPOL, management and control frames go out at 20 MHz, and APs stay backward
   compatible with 20 MHz clients. Don't implement 40/80/160 MHz tuning, but port the code inside a
   width-conditional when it runs for the 20 MHz path or sets shared state.
@@ -28,6 +29,8 @@ FINAL-CHECKLIST.md (before calling the port done).
   can count them.
 - **RX** hands each frame to the `register_rx_callback` sink as a parsed `Packet`, built from the MPDU without
   its FCS.
+- **Tune to channel 1 during `connect()`**: callers don't tune after bring-up. If the C's bring-up leaves
+  another channel or none, end `connect()` with `set_channel(1)`.
 - **Firmware** ships in `chips/<chip>/assets/`; record its source, licence and sha256 in `docs/FIRMWARE.md`.
 
 ## What a port may edit
@@ -92,10 +95,15 @@ A capture is the usbmon pcap plus everything recorded with it: the step timestam
 the exact driver and its source, shows that monitor mode and injection work, and maps the bring-up before you
 write code.
 
-- **Capture** — on a Linux machine, card unplugged: `sudo python src/wifit3/scripts/capture.py`
-  (`--target <BSSID>` adds an injection test). It records the usbmon pcap of plug-in, firmware, monitor mode, a
-  channel sweep and injection, with per-step timestamps (`main.log`), the firmware blob and, for DKMS, the driver
-  source, under `captures_<chip>/`. Keep it in `driver_captures/captures_<chip>/` (gitignored: real MACs).
+- **Capture** — on a Linux machine, card unplugged: `sudo python3 src/wifit3/scripts/capture.py`, then plug it
+  in (replug for more captures, Ctrl+C to finish). It records the usbmon pcap of plug-in, firmware, monitor mode,
+  every channel, probe requests to the most-heard AP on each band (only on channels without `no IR` / `radar
+  detection`) and a driver restart, with per-step timestamps (`main.log`), the firmware blob and, for DKMS, the
+  driver source, under `captures_<module>/`, with AP BSSIDs and SSIDs anonymized. A capture cut short by an
+  unplug is discarded. Keep it in `driver_captures/captures_<chip>/` (gitignored: real MACs).
+  Capture at USB 2.0: a USB 2.0 port (VM: USB 2.0 controller), and for rtw88 / rtw89 `switch_usb_mode=n`, which
+  otherwise switches the card to USB 3. Some cards need a USB 3 controller anyway (MT7610U: EHCI times out its
+  firmware upload).
 - **Monitor mode works** — the over-air pcap must hold unicast frames between other stations.
 - **Source** — the exact version the capture was taken with: DKMS captures include `driver-source/`. Mainline:
   read the driver name and vermagic from `driver.log` and fetch that tag of `torvalds/linux`.
@@ -152,9 +160,8 @@ The chip package (`src/wifit3/chips/<name>/`):
 - **`driver.py` subclasses the `Driver` ABC** (`chips/driver.py`): class attr `SUPPORTED_CHANNELS`
   (`SUPPORTED_IDS` is not on the class), classmethod `from_usb_device(cls, dev, id_entry)`, and `connect()`,
   `set_channel()`, `inject_frame()`, `close()`, `register_rx_callback()`.
-- **Cold vs warm:** if the vendor probe re-initialises a running chip, `connect()` always runs the cold path.
-  Otherwise it may detect a chip left running and skip bring-up (`chips/rt3070/mac.py:is_chip_warm()`,
-  `chips/mt7921au/driver.py:_warm_reattach`).
+- **Cold vs warm:** MediaTek cold-boots on every load. Realtek and Ralink reattach warm where possible;
+  follow how the existing drivers of that vendor do it.
 - **Registration:** nothing to register unless a different chip shares this chip's VID:PID: then add a
   `_VIDPID_FAMILIES` row with a resolver in `device/manager.py`.
 

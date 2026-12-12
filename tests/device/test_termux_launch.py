@@ -33,8 +33,14 @@ def _termux(monkeypatch):
             os.environ[name] = value
 
 
+class _Tty:
+    def isatty(self) -> bool:
+        return True
+
+
 def _run(monkeypatch, *args):
     monkeypatch.setattr(sys, "argv", ["wifit3", *args])
+    monkeypatch.setattr(sys, "stdin", _Tty())
     entry.main()
 
 
