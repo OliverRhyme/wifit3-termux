@@ -23,6 +23,11 @@ def git(*args):
     return result.stdout.strip()
 
 
+def create_tag(tag: str) -> None:
+    """Lightweight tag, whatever the user's ``tag.gpgSign`` says (a signed tag wants a message)."""
+    git("-c", "tag.gpgSign=false", "tag", tag)
+
+
 def upstream_base() -> str:
     source = git("show", "upstream/master:src/wifit3/__init__.py")
     match = re.search(r'__version__ = "(\d+\.\d+\.\d+)"', source)
@@ -73,7 +78,7 @@ def main() -> None:
                     + source[match.end():], encoding="utf-8")
     git("add", str(INIT))
     git("commit", "-m", f"chore(release): wifit3 {version}")
-    git("tag", tag)
+    create_tag(tag)
     previous = f"{base}+termux.{revision}" if revision else base
     print(f"{previous} -> {version}  (tagged {tag})")
     if push:
