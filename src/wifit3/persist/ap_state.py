@@ -6,18 +6,22 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Iterable, Mapping, Optional
+from typing import Iterable, Mapping, Optional, Sequence
 
 from wifit3.crack.hc22000_format import Hc22000Line, hashline_id, read_hc22000
-from wifit3.crack.wpa_psk import psk_matches
+from wifit3.crack.sae_recovery import SaeTarget, passphrase_matches, sae_target
+from wifit3.crack.wpa_psk import RAW_PMK_RE, psk_matches
 from wifit3.dot11.eapol import LLC_SNAP_EAPOL, MIC_LEN, MIC_OFFSET
 from wifit3.dot11.rsn import RSN_OUI
+from wifit3.dot11.sae import PweMethod
 from wifit3.models import AP_RECOVERED_CAPTURE_TYPES, PSK_CAPTURE_TYPES, CaptureType, PersistedCapture
 from wifit3.persist.common import safe_ssid
-from wifit3.persist.exhaustion import ExhaustedWordlist, read_exhausted_wordlists
+from wifit3.persist.exhaustion import (ExhaustedWordlist, read_exhausted_wordlists,
+                                      state_search_failed)
 from wifit3.persist.meta import (bssid_meta_paths, meta_path, read_bssid_metas, read_meta, update_meta,
                                  update_meta_file)
 from wifit3.persist.pcap import read_pcap
+from wifit3.persist.sae_capture import read_sae_capture, sae_capture_id
 from wifit3.text import displayable_ssid
 
 HASHLINES_KEY = "hashlines"
@@ -62,6 +66,7 @@ class Key:
     hashline_ids: frozenset[str]
     live_verifications: tuple[LiveVerification, ...]
     manual_capture_names: frozenset[str] = frozenset()     # its captures typed in through Add key
+    sae_commit_ids: frozenset[str] = frozenset()           # the SAE Commits it derives, of those with a PWE
 
     @property
     def id(self) -> tuple[CaptureType, str]:
@@ -97,6 +102,18 @@ class SsidHistory:
 
 
 @dataclass(frozen=True)
+class SaeCommitFile:
+    """One captures/*_sae.json: what the Vault lists and files an SAE Crack job under."""
+    capture: PersistedCapture
+    capture_id: str             # what its exhaustion is recorded under, as a hashline id is
+    method: PweMethod
+    client_mac: str
+    pwe_recovered: bool         # the 2^32 state search already ran and its PWE is stored
+    state_search_failed: bool   # it ran and found nothing: this AP's PRNG is not the broken one
+    target: Optional[SaeTarget]  # what a PSK is checked against; None until the PWE is stored
+
+
+@dataclass(frozen=True)
 class ApState:
     bssid: str
     ssids: tuple[SsidHistory, ...]          # newest first
@@ -108,8 +125,10 @@ class ApState:
     key_statuses: Mapping[tuple[CaptureType, str], PasswordStatus]    # by Key.id; see ``key_statuses``
     hashline_capture: Optional[PersistedCapture]    # the newest SSID's .hc22000; jobs are filed under it
     uncracked: tuple[DatedHashline, ...]            # the hashlines no key matches, newest first
-    exhausted_wordlists: Mapping[str, frozenset[ExhaustedWordlist]]   # by uncracked hashline id
+    exhausted_wordlists: Mapping[str, frozenset[ExhaustedWordlist]]   # by uncracked hashline or Commit id
     handshake_and_pmkid_files: tuple[PersistedCapture, ...]    # one per file, crackable or not, newest first
+    sae_commits: tuple[SaeCommitFile, ...]                     # newest first
+    uncracked_sae_commits: tuple[SaeCommitFile, ...]           # the Commits no key matches, newest first
 
 
 def epoch_sort_key(epoch: Optional[int]) -> tuple[bool, int]:
@@ -216,33 +235,37 @@ def _key_captures(captures: list[PersistedCapture]) -> dict[tuple[CaptureType, s
     return found
 
 
-def _confirmations(key: Key, hashlines: Iterable[DatedHashline]) -> list[Optional[int]]:
-    """Dates of the authorized hashlines (None when undated), correct live checks and AP recoveries
-    that confirm the key. An M1+M2 match doesn't: it may be a client's wrong password."""
+def _confirmations(key: Key, hashlines: Iterable[DatedHashline],
+                   sae_commits: Iterable[SaeCommitFile]) -> list[Optional[int]]:
+    """Dates of the authorized hashlines (None when undated), SAE Commits, correct live checks and AP
+    recoveries that confirm the key. An M1+M2 match doesn't: it may be a client's wrong password."""
     dates = [h.first_captured for h in hashlines if h.id in key.hashline_ids and h.line.authorized]
+    dates += [c.capture.timestamp for c in sae_commits if c.capture_id in key.sae_commit_ids]
     dates += [v.at for v in key.live_verifications if v.correct]
     if key.ap_recovered_at is not None:
         dates.append(key.ap_recovered_at)
     return dates
 
 
-def confirmed_at(key: Key, hashlines: Iterable[DatedHashline]) -> Optional[int]:
+def confirmed_at(key: Key, hashlines: Iterable[DatedHashline],
+                 sae_commits: Iterable[SaeCommitFile]) -> Optional[int]:
     """When the key was last confirmed; None if nothing dated has (see ``is_confirmed``)."""
-    return max((d for d in _confirmations(key, hashlines) if d is not None), default=None)
+    return max((d for d in _confirmations(key, hashlines, sae_commits) if d is not None), default=None)
 
 
-def is_confirmed(key: Key, hashlines: Iterable[DatedHashline]) -> bool:
-    return bool(_confirmations(key, hashlines))
+def is_confirmed(key: Key, hashlines: Iterable[DatedHashline], sae_commits: Iterable[SaeCommitFile]) -> bool:
+    return bool(_confirmations(key, hashlines, sae_commits))
 
 
 def _matching_key(hashline: DatedHashline, keys: list[Key]) -> Optional[Key]:
     return next((k for k in keys if hashline.id in k.hashline_ids), None)
 
 
-def password_status(hashlines: Iterable[DatedHashline],
-                    keys: Iterable[Key]) -> tuple[PasswordStatus, Optional[Key]]:
-    """Judged on the newest authorized hashline, correct live check, or AP recovery of a PSK or WEP
-    key, else the newest M1+M2 hashline. ``hashlines`` newest first, ``keys`` newest confirmed first."""
+def password_status(hashlines: Iterable[DatedHashline], keys: Iterable[Key],
+                    sae_commits: Sequence[SaeCommitFile] = ()
+                    ) -> tuple[PasswordStatus, Optional[Key]]:
+    """Judged on the newest authorized hashline, SAE Commit with a PWE, correct live check, or AP
+    recovery of a PSK or WEP key, else the newest M1+M2 hashline. Newest first, keys by confirmation."""
     hashlines = list(hashlines)
     keys = [k for k in keys if k.is_password]
     if not keys:
@@ -252,6 +275,10 @@ def password_status(hashlines: Iterable[DatedHashline],
     for h in hashlines:
         if h.line.authorized:
             proofs.append((h.first_captured, _matching_key(h, keys)))
+    for commit in sae_commits:
+        if commit.target is not None:
+            proofs.append((commit.capture.timestamp,
+                           next((k for k in keys if commit.capture_id in k.sae_commit_ids), None)))
     for key in keys:
         for v in key.live_verifications:
             if v.correct:
@@ -280,8 +307,9 @@ def password_status(hashlines: Iterable[DatedHashline],
     return PasswordStatus.CURRENT, newest_key
 
 
-def key_statuses(keys: Iterable[Key], hashlines: Iterable[DatedHashline], status: PasswordStatus,
-                 status_key: Optional[Key]) -> Mapping[tuple[CaptureType, str], PasswordStatus]:
+def key_statuses(keys: Iterable[Key], hashlines: Iterable[DatedHashline], sae_commits: Sequence[SaeCommitFile],
+                 status: PasswordStatus, status_key: Optional[Key]
+                 ) -> Mapping[tuple[CaptureType, str], PasswordStatus]:
     """By Key.id: the AP's status for its status key; else NOT_VERIFIED when unconfirmed, CURRENT
     for a confirmed PIN, STALE for a confirmed password key (newer evidence won)."""
     hashlines = list(hashlines)
@@ -289,7 +317,7 @@ def key_statuses(keys: Iterable[Key], hashlines: Iterable[DatedHashline], status
     for key in keys:
         if key == status_key:
             statuses[key.id] = status
-        elif not is_confirmed(key, hashlines):
+        elif not is_confirmed(key, hashlines, sae_commits):
             statuses[key.id] = PasswordStatus.NOT_VERIFIED
         else:
             statuses[key.id] = PasswordStatus.STALE if key.is_password else PasswordStatus.CURRENT
@@ -313,21 +341,29 @@ def load_ap_state(bssid: str, captures: list[PersistedCapture]) -> ApState:
         key=lambda h: epoch_sort_key(h.first_captured), reverse=True)
     verifications = _stored_verifications(metas)
     manual_capture_names = _manual_capture_names(metas)
+    sae_commits = _sae_commits(captures)
     keys = []
     for (key_type, value), key_captures in _key_captures(captures).items():
         matched = frozenset(h.id for h in hashlines
                             if key_type == CaptureType.WPA_PSK and psk_matches(value, h.line))
+        matched_commits = frozenset(c.capture_id for c in sae_commits
+                                    if key_type == CaptureType.WPA_PSK and c.target is not None
+                                    and not RAW_PMK_RE.fullmatch(value)
+                                    and passphrase_matches(c.target, value.encode()))
         keys.append(Key(key_type, value, tuple(key_captures), matched,
                         tuple(sorted(verifications.get((key_type, value), []), key=lambda v: v.at)),
-                        manual_capture_names.intersection(Path(c.path).name for c in key_captures)))
-    keys.sort(key=lambda k: epoch_sort_key(confirmed_at(k, hashlines)), reverse=True)
+                        manual_capture_names.intersection(Path(c.path).name for c in key_captures),
+                        matched_commits))
+    keys.sort(key=lambda k: epoch_sort_key(confirmed_at(k, hashlines, sae_commits)), reverse=True)
 
-    status, status_key = password_status(hashlines, keys)
-    ssids = _ssid_histories(hashlines, keys)
+    status, status_key = password_status(hashlines, keys, sae_commits)
+    ssids = _ssid_histories(hashlines, keys, sae_commits)
     newest_ssid = safe_ssid(ssids[0].ssid) if ssids else None
     ssid_bytes: Optional[bytes] = None
     if hashlines:
         ssid_bytes = bytes.fromhex(hashlines[0].line.essid)
+    elif ssids and ssids[0].ssid_bytes is not None:
+        ssid_bytes = ssids[0].ssid_bytes
     elif ssids:
         ssid_hex = read_meta(meta_path(ssids[0].ssid, bssid)).get("ssid_hex")
         if isinstance(ssid_hex, str):
@@ -339,16 +375,37 @@ def load_ap_state(bssid: str, captures: list[PersistedCapture]) -> ApState:
                      key=lambda c: (safe_ssid(c.ssid) == newest_ssid, c.timestamp), reverse=True)
     cracked = {hid for key in keys for hid in key.hashline_ids}
     uncracked = tuple(h for h in hashlines if h.id not in cracked)
-    exhausted = read_exhausted_wordlists(metas, [h.id for h in uncracked]) if uncracked else {}
+    cracked_commits = {cid for key in keys for cid in key.sae_commit_ids}
+    uncracked_sae_commits = tuple(c for c in sae_commits if c.capture_id not in cracked_commits)
+    uncracked_ids = [h.id for h in uncracked] + [c.capture_id for c in uncracked_sae_commits]
+    exhausted = read_exhausted_wordlists(metas, uncracked_ids) if uncracked_ids else {}
     handshake_and_pmkid_files = {c.path: c for c in sorted(captures, key=lambda c: c.timestamp)
                                  if c.type in (CaptureType.HS, CaptureType.PMKID)}
     return ApState(bssid, ssids, ssid_bytes, tuple(hashlines), tuple(keys), status, status_key,
-                   key_statuses(keys, hashlines, status, status_key),
+                   key_statuses(keys, hashlines, sae_commits, status, status_key),
                    hc22000[0] if hc22000 else None, uncracked, MappingProxyType(exhausted),
-                   tuple(reversed(handshake_and_pmkid_files.values())))
+                   tuple(reversed(handshake_and_pmkid_files.values())), sae_commits, uncracked_sae_commits)
 
 
-def _ssid_histories(hashlines: list[DatedHashline], keys: list[Key]) -> tuple[SsidHistory, ...]:
+def _sae_commits(captures: list[PersistedCapture]) -> tuple[SaeCommitFile, ...]:
+    """Each saved SAE Commit, read for the fields the Vault lists; unreadable files are skipped."""
+    files = []
+    for capture in sorted((c for c in captures if c.type == CaptureType.SAE),
+                          key=lambda c: c.timestamp, reverse=True):
+        commit = read_sae_capture(Path(capture.path))
+        if commit is None:
+            continue
+        files.append(SaeCommitFile(capture=capture, capture_id=sae_capture_id(commit),
+                                   method=commit.method,
+                                   client_mac=commit.client_mac,
+                                   pwe_recovered=commit.pwe_x is not None,
+                                   state_search_failed=state_search_failed(commit),
+                                   target=sae_target(commit)))
+    return tuple(files)
+
+
+def _ssid_histories(hashlines: list[DatedHashline], keys: list[Key],
+                    sae_commits: tuple[SaeCommitFile, ...]) -> tuple[SsidHistory, ...]:
     seen: dict[str, list[int]] = {}
     ssid_bytes_by_ssid: dict[str, bytes] = {}
     for h in hashlines:
@@ -358,6 +415,13 @@ def _ssid_histories(hashlines: list[DatedHashline], keys: list[Key]) -> tuple[Ss
         for capture in key.captures:
             if capture.ssid and capture.ssid not in seen:
                 seen[capture.ssid] = [capture.timestamp]
+    for commit in sae_commits:                      # an SAE-only AP has no hashline to name it
+        capture = commit.capture
+        if not capture.ssid:
+            continue
+        seen.setdefault(capture.ssid, []).append(capture.timestamp)
+        if capture.ssid_bytes is not None:
+            ssid_bytes_by_ssid.setdefault(capture.ssid, capture.ssid_bytes)
     histories = [SsidHistory(ssid, ssid_bytes_by_ssid.get(ssid), min(epochs, default=None), max(epochs, default=None))
                  for ssid, epochs in seen.items()]
     return tuple(sorted(histories, key=lambda s: epoch_sort_key(s.last_seen), reverse=True))

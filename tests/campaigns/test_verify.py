@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from wifit3.campaigns import treelog
 from wifit3.campaigns.verify.campaign import VerifyOutcome
 from wifit3.campaigns.verify.pin import VerifyPinCampaign
 from wifit3.campaigns.verify.psk import VerifyPskCampaign
@@ -75,7 +76,8 @@ def _associates(monkeypatch, associated: bool = True):
 
 
 async def _run(campaign_class, array, value):
-    campaign = campaign_class(array, array.access_points[BSSID], value, log=MagicMock())
+    campaign = campaign_class(array, array.access_points[BSSID], value)
+    campaign.log = MagicMock()
     await campaign._loop()
     return campaign
 
@@ -98,7 +100,8 @@ async def test_verify_psk_m3_is_verified(monkeypatch):
 
     assert (campaign.outcome, campaign.error) == (VerifyOutcome.VERIFIED, None)
     steps = [call.args[0] for call in campaign.log.call_args_list]
-    assert steps == ["associated", "M1 received, M2 sent", "M3 received"]
+    assert steps == [treelog.branch(step) for step in
+                     ("associated", "[cyan bold]M1 → M2[/]: sending our MIC", "[cyan bold]M3[/]: AP accepted our MIC")]
 
 
 async def test_verify_psk_m2_takes_the_m1s_key_descriptor_version(monkeypatch):

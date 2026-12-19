@@ -18,6 +18,7 @@ import usb.util
 
 from wifit3.chips.driver import DeviceID, Driver, FakeMacSupport, ProgressCallback
 from wifit3.errors import BringUpError, SetChannelError, is_device_gone
+from wifit3.dot11.packet import Packet
 from wifit3.dot11.parser import WlanFrameParser
 
 from ..rx_reader import RxReaderThread
@@ -47,7 +48,7 @@ class RT5370Driver(Driver):
         self._tx_usb_endpoint: list[int] = [0] * (C.QID_AC_BK + 1)   # queue->usb_endpoint by TX qid
         self._q_index: list[int] = [0] * (C.QID_AC_BK + 1)   # queue->index[Q_INDEX] by TX qid
         self._tx_seq: int = 0            # running 802.11 seq stamped into injected frames
-        self._rx_cb: Optional[Callable[[dict], None]] = None
+        self._rx_cb: Optional[Callable[[Packet], None]] = None
         self._on_lost: Optional[Callable[[Exception], None]] = None
         self._reader: Optional[RxReaderThread] = None
         self._io_lock = asyncio.Lock()   # serializes the set_channel / inject / active-monitor coroutines
@@ -58,7 +59,7 @@ class RT5370Driver(Driver):
     def from_usb_device(cls, dev: usb.core.Device, id_entry: DeviceID) -> "RT5370Driver":
         return cls(RT5370Transport(dev))
 
-    def register_rx_callback(self, cb: Callable[[dict], None]) -> None:
+    def register_rx_callback(self, cb: Callable[[Packet], None]) -> None:
         self._rx_cb = cb
 
     def register_disconnect_callback(self, cb: Callable[[Exception], None]) -> None:
@@ -118,10 +119,13 @@ class RT5370Driver(Driver):
         monitor.enable_monitor(t, chip, ev)                    # airmon monitor entry
 
     def _tune(self, channel: int) -> None:
+        chip, ev = self._chip, self._eeprom
+        if chip is None or ev is None:
+            raise SetChannelError("rt5370: driver is not connected")
         # Runs on an executor thread; _hw_lock guarantees only one hardware op touches
         # the device at a time even when a cancelled tune's thread is still draining.
         with self._hw_lock:
-            chan.set_channel(self.transport, self._chip, self._eeprom, channel)
+            chan.set_channel(self.transport, chip, ev, channel)
 
     async def connect(self, progress_cb: Optional[ProgressCallback] = None) -> bool:
         loop = asyncio.get_running_loop()

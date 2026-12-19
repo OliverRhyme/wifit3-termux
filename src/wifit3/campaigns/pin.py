@@ -26,12 +26,16 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from wifit3.campaigns import treelog
 from wifit3.persist.common import wps_run_state_name
 from wifit3.persist.config import Config
 
 from .campaign import Campaign
+from wifit3.models import AccessPoint
+from wifit3.wlan.array import WlanArray
 from .wps import known_pins
 from .wps import pins as pinmod
+from wifit3.wlan.lease import Lease
 from wifit3.wlan.station import Association, WlanTransport
 from wifit3.dot11 import random_client_mac, str_to_mac
 from wifit3.dot11.wsc.assoc_ie import WPS_REQ_REGISTRAR, wps_assoc_ie
@@ -117,8 +121,7 @@ def wps_status_markup(camp) -> str:
     from rich.markup import escape
     st = camp.state
     if st.found_pin is not None:
-        return (f"[black bold on cyan] PIN CRACKED: ✓ "
-                f"{escape(st.found_pin or EMPTY_PIN_LABEL)} [/black bold on cyan]")
+        return treelog.on_cyan(f"✓ WPS PIN: {escape(st.found_pin or EMPTY_PIN_LABEL)}")
     tested = _compact_count(st.tested)
     if camp.status == "locked":
         # Countdown updates each tick
@@ -174,24 +177,21 @@ class WpsCampaign(Campaign):
     def status_headlines(self, vault) -> list[str]:
         from rich.markup import escape
         if self.state.found_pin is not None:
-            return ["[black bold on green] ✓ WPS PIN cracked [/black bold on green]",
+            return [treelog.on_green("✓ WPS PIN cracked"),
                     f"[dim]PIN {escape(self.state.found_pin or EMPTY_PIN_LABEL)}[/dim]"]
         return ["[bold cyan]● WPS PIN brute-force[/bold cyan]",
                 f"[dim]{wps_status_markup(self)}[/dim]"]
 
-    def __init__(self, array, target, log=None, attempt_delay: float = 0.0):
-        super().__init__(ap=target, array=array)
-        self.target = target
-        self.bssid = target.bssid.lower()
+    def __init__(self, array: WlanArray, ap: AccessPoint):
+        super().__init__(array, ap)
+        self.bssid = ap.bssid.lower()
         self.state_dir = Config.captures_dir
-        self.log = log or logger.info
-        self.attempt_delay = attempt_delay
 
         self.our_mac = random_client_mac()
-        self.wsc_2_0 = target.wps_version == "2.0"
+        self.wsc_2_0 = ap.wps_version == "2.0"
         self.assoc: Optional[Association] = None
         self.transport: Optional[WlanTransport] = None
-        self._lease = None
+        self._lease: Optional[Lease] = None
         self._tx_ack = True
         self._ack_resends = 1        # max resends of an un-ACKed M-frame
         self._ap_ever_acked = False  # If AP ever ACK'd any of our frames
@@ -240,26 +240,10 @@ class WpsCampaign(Campaign):
             try:
                 data = json.loads(path.read_text())
                 data.setdefault("bssid", self.bssid)
-                st = CampaignState(**{k: data[k] for k in data if k in CampaignState.__annotations__})
-                if st.found_pin is not None:
-                    # Previous run recovered the PIN. The user clicking WPS PIN
-                    # again means "verify against the live AP", handled by
-                    # _run switching to the "verify" phase.
-                    self.log(f"resumed campaign: previously recovered PIN "
-                             f"[black bold on cyan] {st.found_pin or EMPTY_PIN_LABEL} "
-                             f"[/black bold on cyan]")
-                elif st.first_half:
-                    # In-progress with first-half locked in. Surface it.
-                    self.log(f"resumed campaign: [cyan]{st.tested:,}[/cyan]"
-                             f"/11,000 pins, [cyan bold]{st.first_half}[/cyan bold]"
-                             f"[bold]????[/bold]")
-                else:
-                    self.log(f"resumed campaign: [cyan]{st.tested:,}[/cyan]"
-                             f"/11,000 pins")
-                return st
+                return CampaignState(**{k: data[k] for k in data if k in CampaignState.__annotations__})
             except Exception as e:
                 logger.warning("WPS state load failed (%s); starting fresh", e)
-        return CampaignState(bssid=self.bssid, ssid=self.target.ssid or "")
+        return CampaignState(bssid=self.bssid, ssid=self.ap.ssid or "")
 
     def _save_state(self) -> None:
         self.state.updated = time.time()
@@ -311,11 +295,11 @@ class WpsCampaign(Campaign):
     # ---- the sweep ----------------------------------------------------------
     async def _ensure_session(self) -> bool:
         if self.assoc is None:
-            self.assoc = Association(self._lease.iface, self.bssid, self.target.ssid_bytes or b"",
-                                     self.target, our_mac=self.our_mac,
+            self.assoc = Association(self._lease.iface, self.bssid, self.ap.ssid_bytes or b"",
+                                     self.ap, our_mac=self.our_mac,
                                      assoc_trailer_ies=wps_assoc_ie(WPS_REQ_REGISTRAR, self.wsc_2_0),
                                      should_stop=lambda: self.stopped,
-                                     beacon_frame=self.target.last_beacon_frame)
+                                     beacon_frame=self.ap.last_beacon_frame)
             self.assoc.start()
             self.transport = WlanTransport(self._lease.iface, str_to_mac(self.bssid), self.our_mac)
             self.transport.start()
@@ -329,7 +313,7 @@ class WpsCampaign(Campaign):
             return AttemptOutcome(PinResult.PROTO_ERROR, pin, detail="assoc failed")
         self.transport.drain()
         reg = WpsRegistrar(self.transport, str_to_mac(self.bssid), self.our_mac,
-                           channel=self.target.channel, wsc_2_0=self.wsc_2_0,
+                           channel=self.ap.channel, wsc_2_0=self.wsc_2_0,
                            tx_ack=self._tx_ack,
                            ack_resends=self._ack_resends if self._tx_ack else 0,
                            should_stop=lambda: self.stopped)
@@ -431,7 +415,7 @@ class WpsCampaign(Campaign):
                          f"[dim](PSK unchanged)[/dim]")
             elif old_psk != "":
                 self.log(f"[bold green]verified[/bold green] PIN [cyan]{pin}[/cyan]: "
-                         f"[bold yellow]PSK CHANGED[/bold yellow] "
+                         f"[bold yellow]PSK changed[/bold yellow] "
                          f"[dim](updated below)[/dim]")
             else:
                 self.log(f"[bold green]verified[/bold green] PIN [cyan]{pin}[/cyan]")
@@ -441,9 +425,7 @@ class WpsCampaign(Campaign):
         if out.first_half_ok:
             # PIN changed: SECOND_HALF_WRONG, first half still valid
             kept = pinmod.split_pin(pin)[0]
-            self.log(f"[yellow]PIN's second half changed[/yellow], "
-                     f"first half [green]{kept}[/green] still valid; "
-                     f"sweeping second half again")
+            self.log(f"[yellow]PIN's 2nd half changed[/yellow]; first half [green]{kept}[/green] still valid")
             st.first_half = kept
             st.found_pin = None
             st.found_psk = None
@@ -454,7 +436,7 @@ class WpsCampaign(Campaign):
         if out.result is PinResult.FIRST_HALF_WRONG:
             # PIN changed: Nothing from old PIN is recoverable.
             self.log("[red]PIN no longer valid[/red] "
-                     "[dim](first half wrong, restarting full sweep)[/dim]")
+                     "[dim](first half wrong, starting over)[/dim]")
             st.first_half = None
             st.found_pin = None
             st.found_psk = None
@@ -466,24 +448,31 @@ class WpsCampaign(Campaign):
             st.dead_first_halves = [pin[:4]]   # earlier rejections were against the old PIN
 
     async def _loop(self) -> None:
+        st = self.state
+        if st.updated and st.found_pin is not None:
+            self.log("resuming with recovered PIN "
+                     + treelog.on_cyan(st.found_pin or EMPTY_PIN_LABEL))
+        elif st.updated and st.first_half:
+            self.log(f"resuming from [cyan]{st.tested:,}[/cyan]"
+                     f"/11,000 pins, [cyan bold]{st.first_half}[/cyan bold]"
+                     f"[bold]????[/bold]")
+        elif st.updated:
+            self.log(f"resuming from [cyan]{st.tested:,}[/cyan]"
+                     f"/11,000 pins")
         self.status = "running"
-        self._lease = self.array.lease(channel=self.target.channel, fake_mac=True,
-                                       bssid=str_to_mac(self.bssid), ack_tally=self._tx_ack)
+        self._lease = self.array.lease(channel=self.ap.channel,
+                                       bssid=str_to_mac(self.bssid), enable_rx_acks=self._tx_ack)
         await self._lease.acquire()
-        warning = self._lease.iface.active_monitor_warning()
-        if warning is not None:
-            self.log(warning)
-        self.our_mac = str_to_mac(self._lease.active_monitor_mac)
-        name = self.target.ssid or self.bssid
+        self.our_mac = self._lease.active_monitor_mac
+        name = self.ap.ssid or self.bssid
         logger.info("WPS campaign start on %s (mac %s)", name, self.our_mac.hex())
 
         # When resuming with a previously-recovered PIN, re-verify it against the AP
         if self.state.phase == "done" and self.state.found_pin is not None:
-            self.log("re-verifying PIN against the AP")
+            self.log("re-verifying PIN with the AP")
             self.state.phase = "verify"
         elif self._oui_pin_count:
-            self.log(f"[dim]prioritizing [bold]{self._oui_pin_count} OUI-matching "
-                     f"default PIN(s)[/bold][/dim]")
+            self.log(f"[dim]trying [bold]{self._oui_pin_count}[/bold] vendor default PINs first[/dim]")
 
         try:
             while not self.stopped:
@@ -504,7 +493,7 @@ class WpsCampaign(Campaign):
                     if self._consecutive_locks_no_progress >= self._MAX_LOCKS_NO_PROGRESS:
                         self.status = "failed"
                         self.fail_reason = (
-                            f"WPS stayed locked for {self._consecutive_locks_no_progress} "
+                            f"WPS locked for {self._consecutive_locks_no_progress} "
                             "cycles without PIN progress"
                         )
                         self._save_state()
@@ -570,8 +559,6 @@ class WpsCampaign(Campaign):
 
                 if self.state.attempts % self._SAVE_EVERY == 0:
                     self._save_state()
-                if self.attempt_delay:
-                    await asyncio.sleep(self.attempt_delay)
             logger.info("WPS campaign %s on %s after %d attempt(s)%s", self.status, name,
                         self.state.attempts,
                         f": {self.fail_reason}" if self.fail_reason else "")
@@ -589,7 +576,7 @@ class WpsCampaign(Campaign):
         """Mark the lock state, optionally wait it out, then release."""
         # Don't treat a silent AP (0 ACKs) as locked.
         if not beacon_locked and self._tx_ack and not self._ap_ever_acked:
-            self.log("[orange1]No ACK from AP[/orange1] [dim](retrying, no backoff)[/dim]")
+            self.log("[yellow]no ACK from AP[/yellow] [dim](retrying)[/dim]")
             self.lock.note_progress()
             self._last_attempt_sig = None
             return
@@ -714,13 +701,11 @@ class WpsCampaign(Campaign):
             return False
         self._timeout_retries += 1
         if self._timeout_retries > self._MAX_TIMEOUT_RETRIES:
-            self.log(f"{self._attempt_prefix(pin)} → [dim]no reply after "
-                     f"{self._timeout_retries} tries, conceding as wrong[/dim]")
+            self.log(f"{self._attempt_prefix(pin)} → [dim]no reply {self._timeout_retries}x, assuming wrong[/dim]")
             self._timeout_retries = 0
             return False                  # give up retrying; fall through to advance
         lost = "M5" if out.result is PinResult.FIRST_HALF_WRONG else "M7"
-        self.log(f"{self._attempt_prefix(pin)} → [dim]no reply (likely a lost {lost}), "
-                 f"retrying (#{self._timeout_retries})[/dim]")
+        self.log(f"{self._attempt_prefix(pin)} → [dim]no reply (lost {lost}?), retrying (#{self._timeout_retries})[/dim]")
         self.lock.note_progress()         # a lost reply isn't a lock; keep the strike clean
         return True
 
@@ -739,7 +724,7 @@ class WpsCampaign(Campaign):
         one-shot-per-MAC (proven on hardware), so this is not part of the normal loop."""
         self._reset_session()
         old = self.our_mac
-        self.our_mac = await self._lease.rotate_mac()
+        self.our_mac = await self._lease.set_random_mac()
         logger.debug("WPS rotated MAC %s -> %s", old.hex(), self.our_mac.hex())
 
     def _attempt_prefix(self, pin: str) -> str:
@@ -775,7 +760,7 @@ class WpsCampaign(Campaign):
             return
         if first_half_retired:
             self.log(f"{label} → [red]first half wrong[/red] [dim bold]\\[M4][/dim bold] "
-                     f"[yellow](half {prev_first_half} was wrong, resuming the sweep)[/yellow]")
+                     f"[yellow]({prev_first_half} was wrong)[/yellow]")
             return
         if out.result is PinResult.FIRST_HALF_WRONG:
             self.log(f"{label} → [red]first half wrong[/red] [dim bold]\\[M4][/dim bold]")
@@ -786,11 +771,11 @@ class WpsCampaign(Campaign):
             if out.detail == "assoc failed":   # not a NACK, we never associated (AP often locked)
                 if self._tx_ack and not self._ap_ever_acked:
                     # Zero ACKs: the AP isn't hearing us at all (out of range).
-                    self.log(f"{label} → [orange1]no assoc[/orange1] "
+                    self.log(f"{label} → [yellow]no assoc[/yellow] "
                              f"[dim bold](0 TX ACKs)[/dim bold]")
                 else:
                     # AP heard us (ACKed) but wouldn't complete association.
-                    self.log(f"{label} → [orange1]no assoc response[/orange1]")
+                    self.log(f"{label} → [yellow]no assoc response[/yellow]")
             else:
                 # De-swallowed reason: the AP answered with a NACK carrying a config-error.
                 why = (config_error_name(out.config_error)

@@ -7,7 +7,7 @@ from typing import List, Optional, Callable, Any
 
 import usb.core
 
-from wifit3.chips.driver import Driver, FakeMacSupport
+from wifit3.chips.driver import Driver, FakeMacSupport, ProgressCallback
 from wifit3.chips.products import ProductName
 from wifit3.errors import (
     BringUpError, BringUpPermissionsError, is_device_gone, is_permission_error,
@@ -63,7 +63,7 @@ class WlanInterface:
         if self._rx_callbacks:
             self._fire_rx_callbacks(pkt)
 
-    async def connect(self, progress_cb: Optional[Callable[[float, str], None]] = None) -> bool:
+    async def connect(self, progress_cb: Optional[ProgressCallback] = None) -> bool:
         """Initializes the underlying hardware handshake. A failure that is really the card being
         unopenable for a fixable access reason (Windows not WinUSB-bound, Linux EACCES/EBUSY) is
         re-raised as BringUpPermissionsError so the caller can offer the one-time setup."""
@@ -144,15 +144,6 @@ class WlanInterface:
         """The card's own MAC (the driver reads it during bring-up), or None before connect()."""
         return self.driver.mac_address
 
-    def active_monitor_warning(self) -> Optional[str]:
-        """Treelog warning (rich markup) if this card can't HW-ACK a spoofed MAC, else None."""
-        support = self.driver.FAKE_MAC
-        if support in (FakeMacSupport.SPOOFABLE, FakeMacSupport.FIXED_MAC):
-            return None
-        reason = "not possible (hard-MAC)" if support is FakeMacSupport.NONE else "not implemented"
-        return (f"⚠  [orange1][bold]Active Monitor[/bold] {reason} "
-                f"for [bold]{self._chipset}[/bold][/orange1]")
-
     def register_disconnect_callback(self, callback_func: Callable[[Exception], None]):
         """Register a subscriber for adapter loss: func(exc)."""
         if callback_func not in self._disconnect_callbacks:
@@ -221,7 +212,7 @@ class WlanInterface:
         """Channels the active driver can tune to (delegates to the driver)."""
         return self.driver.SUPPORTED_CHANNELS
 
-    async def start_hopping(self, channels: List[int] = None, interval: float = 0.5):
+    async def start_hopping(self, channels: Optional[List[int]] = None, interval: float = 0.5):
         """Spawn the hop task across ``channels``. Called again while already hopping, it replaces the
         running hop (the array re-spreads this way when a card is added or removed), not a no-op."""
         async with self._hop_lock:

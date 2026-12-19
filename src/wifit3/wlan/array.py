@@ -18,7 +18,7 @@ from wifit3.models import AccessPoint, Client
 from wifit3.wlan.dedupe import StreamMerger
 from wifit3.wlan.interface import WlanInterface
 from wifit3.wlan.packet_stats import PacketStats
-from wifit3.wlan.sink import WlanSink
+from wifit3.wlan.sink import OWN_MAC_RELEASE_DELAY_S, WlanSink
 from wifit3.wlan.lease import Lease
 from wifit3.wlan.wep_store import WepCaptureStore
 
@@ -48,8 +48,10 @@ class WlanArray:
         self._sink = sink or WlanSink()
         self._dedupe = StreamMerger(window=window)
         self._stray_beacon_channels: Dict[str, int] = {}  # bssid -> decoy channel; its beacons are ours
+        self._stray_beacon_releases: Dict[str, asyncio.TimerHandle] = {}
         self._evil_twin_bssids: Set[str] = set()          # our own twin APs; hidden from the scanner
-        self._disconnect_callbacks: List[Callable[[Exception, int], None]] = []
+        self._leased: Set[WlanInterface] = set()
+        self._disconnect_callbacks: List[Callable[[Optional[Exception], int], None]] = []
         self._name_counter = 0
         # Hop state: the channel partition is computed only in start_hopping; every membership change
         # while hopping re-invokes it so the SPREAD tracks the live pool. Nothing outside drives it.
@@ -162,26 +164,39 @@ class WlanArray:
             return self._preferred
         return min(cands, key=fake_mac_rank)
 
-    def lease(self, channel: Optional[int] = None, fake_mac: bool = False, bssid: Optional[bytes] = None,
-              ack_tally: bool = False, iface: Optional[WlanInterface] = None) -> Lease:
+    def lease(self, channel: Optional[int] = None, iface: Optional[WlanInterface] = None,
+              fake_mac: str | bytes | None = None, active_monitor: bool = True, register_mac: bool = True,
+              bssid: Optional[bytes] = None, enable_rx_acks: bool = False) -> Lease:
         """Scoped hold on one interface (selected by ``channel`` unless ``iface`` is given).
-        Restores channel, fake MAC and ACK tally on exit; raises when no interface can serve."""
+        Restores channel, active monitor and RX ACKs on exit; raises when no interface can serve."""
         target = iface
         if target is None and channel is not None:
             target = self.select_iface(channel)
         if target is None:
             raise RuntimeError(f"no device can tune to channel {channel}")
-        return Lease(self, target, channel=channel, fake_mac=fake_mac,
-                     bssid=bssid, ack_tally=ack_tally)
+        return Lease(self, target, channel=channel, fake_mac=fake_mac, active_monitor=active_monitor,
+                     register_mac=register_mac, bssid=bssid, enable_rx_acks=enable_rx_acks)
 
-    def register_disconnect_callback(self, cb: Callable[[Exception, int], None]) -> None:
+    def mark_leased(self, iface: WlanInterface) -> None:
+        """Called by ``Lease`` on enter; raises when another lease holds ``iface``."""
+        if iface in self._leased:
+            raise RuntimeError(f"{iface.name} is already leased")
+        self._leased.add(iface)
+
+    def unmark_leased(self, iface: WlanInterface) -> None:
+        self._leased.discard(iface)
+
+    def register_disconnect_callback(self, cb: Callable[[Optional[Exception], int], None]) -> None:
         """Subscribe to member loss: cb(exc, remaining_card_count)."""
         if cb not in self._disconnect_callbacks:
             self._disconnect_callbacks.append(cb)
 
     def _ingest(self, iface: WlanInterface, pkt: Packet) -> None:
-        """One card's raw frame: drop our own transmissions, dedupe across cards, and fold the novel
-        copy into the shared 802.11 state (every card still contributes its own signal on a dup)."""
+        """One card's raw frame: drop it while the card's channel is unknown or when we sent it, dedupe
+        across cards, and fold the novel copy into the shared 802.11 state."""
+        channel = iface.current_channel
+        if channel is None:
+            return
         card_id = iface.name
         # Drop frames WE transmitted, keyed on the transmitter (Addr2/TA), NOT pkt.source: on a
         # FromDS frame source is addr3, so the AP's fresh-IV rebroadcast of our replayed ARP (our MAC
@@ -195,17 +210,25 @@ class WlanArray:
             card_id, pkt.raw, time.monotonic()
         )
         if novel_globally:
-            self._sink.update(pkt, card_id, channel_hint=iface.current_channel)
+            self._sink.update(pkt, card_id, channel_hint=channel)
             self._sink.dispatch_rx(pkt)
         elif is_first_for_card:
             self._sink.record_signal(card_id, pkt.bssid, pkt.rssi)
 
     def ignore_stray_beacons(self, bssid: str, channel: int) -> None:
         """Drop this BSSID's beacons/probe-resps on ``channel``."""
+        release = self._stray_beacon_releases.pop(bssid, None)
+        if release is not None:
+            release.cancel()
         self._stray_beacon_channels[bssid] = channel
 
     def stop_ignoring_stray_beacons(self, bssid: str) -> None:
-        self._stray_beacon_channels.pop(bssid, None)
+        """Inverse of ``ignore_stray_beacons``, OWN_MAC_RELEASE_DELAY_S later."""
+        release = self._stray_beacon_releases.pop(bssid, None)
+        if release is not None:
+            release.cancel()
+        self._stray_beacon_releases[bssid] = asyncio.get_running_loop().call_later(
+            OWN_MAC_RELEASE_DELAY_S, self._stray_beacon_channels.pop, bssid, None)
 
     def _is_stray_beacon(self, pkt: Packet) -> bool:
         return (isinstance(pkt, (BeaconPacket, ProbeResponsePacket))

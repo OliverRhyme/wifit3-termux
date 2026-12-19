@@ -15,16 +15,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional
 
 from wifit3.crack.hc22000_format import Hc22000Line
+from wifit3.dot11.mac import mac_to_str
 from wifit3.crack.wpa_psk import psk_matches, psk_verdict
 from wifit3.id.ssid import strip_suffix
-from wifit3.models import WPS_CAPTURE_TYPES, CaptureType, PersistedCapture
+from wifit3.models import WPS_CAPTURE_TYPES, CaptureType, PersistedCapture, ToolName
 from wifit3.persist import ap_state, save
-from wifit3.persist.ap_state import ApState, Key, PasswordStatus, read_hashlines
+from wifit3.persist.ap_state import (ApState, Key, PasswordStatus, SaeCommitFile,
+                                     read_hashlines)
 from wifit3.persist.capture_history import load_capture_index, summarize
 from wifit3.persist.common import LEGACY_CAPTURE_RE, bssid_to_dashed, safe_ssid, wps_run_state_name
 from wifit3.persist.config import Config
 from wifit3.persist.meta import clear_meta_paths_cache, meta_path, read_meta, update_meta, update_meta_file
 from wifit3.persist.pcap import FourWayHandshake, HandshakePcaps, read_handshakes
+from wifit3.persist.sae_capture import SaeCapture, save_sae_capture
 from wifit3.persist.save import SaveResult
 from wifit3.text import displayable_ssid
 from wifit3.vault.manager import JobManager
@@ -83,6 +86,12 @@ def crosses_auto_crack_threshold(before: List[Hc22000Line], after: List[Hc22000L
             and any(line.authorized for line in after))
 
 
+def crosses_sae_auto_crack_threshold(sae_commits: Iterable[SaeCommitFile]) -> bool:
+    """True on the AP's first Commit only: a later one costs another 2^32 state search to learn the same
+    passphrase, and the user can still start that by hand."""
+    return len(list(sae_commits)) == 1
+
+
 class Vault:
     """Caches the on-disk capture index (from Config.captures_dir) and is the
     backend interface for querying/deleting capture files.
@@ -92,6 +101,7 @@ class Vault:
     _KIND_LABELS = {
         CaptureType.HS: "Handshake",
         CaptureType.PMKID: "PMKID",
+        CaptureType.SAE: "SAE Commit",
         CaptureType.WEP: "WEP Key",
         CaptureType.WPS_PIN: "WPS PIN",
         CaptureType.WPS_PBC: "WPS PBC",
@@ -364,7 +374,10 @@ class Vault:
             indexed = {c.path for c in self.persisted(ap.bssid)}
             for path in written:
                 if str(path) not in indexed:
-                    epoch = int(LEGACY_CAPTURE_RE.match(path.name).group("epoch"))
+                    match = LEGACY_CAPTURE_RE.match(path.name)
+                    if match is None:
+                        raise ValueError(f"{path.name} is not a wifit3 capture file name")
+                    epoch = int(match.group("epoch"))
                     self._index.setdefault(ap.bssid, []).insert(0, PersistedCapture(
                         type=CaptureType.HS, timestamp=epoch, path=str(path), bssid=ap.bssid,
                         ssid=safe_ssid(ap.ssid)))
@@ -374,6 +387,47 @@ class Vault:
 
     def save_pmkid(self, ap: "AccessPoint", client_mac: str) -> Optional[HashlineSaveResult]:
         return self._save_hashlines(ap, CaptureType.PMKID, lambda: save.save_pmkid(ap, client_mac))
+
+    def save_sae_commit(self, ap: "AccessPoint", scalar_hex: str) -> Optional[SaveResult]:
+        """Write ``ap.sae_commits[scalar_hex]`` to captures/, without the PWE: recovering that
+        costs a 2^32 state search, which the cracker runs and stores back into the same file."""
+        commit = ap.sae_commits.get(scalar_hex)
+        if commit is None or not ap.ssid:
+            return None
+        result = save_sae_capture(SaeCapture(
+            bssid=ap.bssid, ssid=ap.ssid, ssid_bytes=ap.ssid_bytes,
+            client_mac=mac_to_str(commit.receiver), method=commit.method,
+            group=commit.group, captured_at=int(time.time()),
+            scalar=commit.scalar, element_x=commit.element_x, element_y=commit.element_y))
+        update_meta(ap.ssid, ap.bssid, ap.ssid_bytes)
+        if result.was_new:
+            match = LEGACY_CAPTURE_RE.match(result.path.name)
+            if match is None:
+                raise ValueError(f"{result.path.name} is not a wifit3 capture file name")
+            epoch = int(match.group("epoch"))
+            capture = PersistedCapture(
+                type=CaptureType.SAE, timestamp=epoch, path=str(result.path), bssid=ap.bssid,
+                ssid=ap.ssid, ssid_bytes=ap.ssid_bytes)
+            self._insert_capture(capture)
+            self._auto_crack_sae(ap, capture)
+        return result
+
+    def _auto_crack_sae(self, ap: "AccessPoint", capture: PersistedCapture) -> None:
+        """SAE Crack a new Commit when auto-crack is on, whichever tool it names: no other tool
+        reads a Commit, and the search it starts is this AP's only path to a passphrase."""
+        if not Config.auto_crack:
+            return
+        tool = self.manager.tools.get(ToolName.SAE_CPU_CRACK)
+        config = tool.auto_crack_config() if tool is not None else None
+        if tool is None or config is None:
+            return
+        state = self.ap_state(ap.bssid)
+        if state.status is PasswordStatus.CURRENT:
+            return      # don't auto-crack known networks
+        if not crosses_sae_auto_crack_threshold(state.sae_commits):
+            return
+        self.manager.submit_job(tool.name, capture, self.add_probed_ssids(config),
+                                hashlines=[], auto_crack=True)
 
     def _save_hashlines(self, ap: "AccessPoint", kind: CaptureType,
                         write: Callable[[], Optional[SaveResult]]) -> Optional[HashlineSaveResult]:

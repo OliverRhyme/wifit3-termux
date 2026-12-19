@@ -11,6 +11,7 @@ import usb.core
 from wifit3.chips.driver import DeviceID, Driver, FakeMacSupport, ProgressCallback
 from wifit3.dot11.chan import is_dfs_channel
 from wifit3.dot11.mac import mac_to_str
+from wifit3.dot11.packet import Packet
 from wifit3.errors import BringUpError, SetChannelError
 
 from .constants import (
@@ -97,7 +98,7 @@ class MT76x0UDriver(Driver):
         self.is_mt7630: bool = False
         # Archer T1U driver_info = 1 [SRC] mt76x0/usb.c:35, :245-246
         self.no_2ghz: bool = (id_entry.vid, id_entry.pid) == (0x2357, 0x0105)
-        self._rx_callback: Optional[Callable[[dict], None]] = None
+        self._rx_callback: Optional[Callable[[Packet], None]] = None
         self.fw_info: Optional[dict] = None
         self.efuse_full: Optional[EFUSEFullInfo] = None
         self.bbp_version: Optional[int] = None
@@ -106,7 +107,7 @@ class MT76x0UDriver(Driver):
         self.cal = MT76x02Calibration()   # dev->cal
         self.current_channel: Optional[int] = None
         self._scanning: bool = False   # last tune was set_channel(scan=True)
-        self._rx_callback: Optional[Callable[[dict], None]] = None
+        self._rx_callback: Optional[Callable[[Packet], None]] = None
         self._on_lost: Optional[Callable[[Exception], None]] = None
         self._rx_drainer = None   # rx.RxDrainer or None (typed late to dodge circulars)
         self._mac_work_task: Optional[asyncio.Task] = None
@@ -116,7 +117,7 @@ class MT76x0UDriver(Driver):
         self._stat_work: Optional[asyncio.Task] = None   # dev->usb.stat_work; running = MT76_READING_STATS
 
     # ---- Hooks --------------------------------------------------------
-    def register_rx_callback(self, cb: Callable[[dict], None]) -> None:
+    def register_rx_callback(self, cb: Callable[[Packet], None]) -> None:
         """Receives each parsed RX frame from the RxDrainer."""
         self._rx_callback = cb
 
@@ -124,7 +125,7 @@ class MT76x0UDriver(Driver):
         """Receives a terminal RX-reader failure (unplug); read at call time, so any registration order works."""
         self._on_lost = cb
 
-    def _on_decoded_rx(self, parsed: dict) -> None:
+    def _on_decoded_rx(self, parsed: Packet) -> None:
         """RxDrainer frame_callback: forwards to the registered RX callback."""
         cb = self._rx_callback
         if cb is not None:
@@ -475,6 +476,9 @@ class MT76x0UDriver(Driver):
 
     def _set_channel_sync(self, channel: int, scan: bool) -> None:
         """Sync core of `set_channel`; mac80211 skips an unchanged chandef and scan state (main.c:151-152)."""
+        efuse_full = self.efuse_full
+        if efuse_full is None:
+            raise SetChannelError("MT7610U: driver is not connected")
         if channel == self.current_channel and scan == self._scanning:
             return
         with self._hw_lock:
@@ -484,7 +488,7 @@ class MT76x0UDriver(Driver):
                 self.current_channel = channel   # phy->chandef = *chandef [SRC] mac80211.c:1048
                 self._scanning = scan
                 set_channel_20mhz(self.transport, self.mcu, channel, self.cal_rx, cal=self.cal, scan=scan,
-                                  efuse_full=self.efuse_full, is_mt7630=self.is_mt7630)
+                                  efuse_full=efuse_full, is_mt7630=self.is_mt7630)
                 mt76x02_mac_cc_reset(self.transport)   # [SRC] mt76x0/main.c:21-22
                 mt76x02_edcca_init(self.transport)
             except (PHYInitError, usb.core.USBError) as e:
@@ -834,7 +838,10 @@ class MT76x0UDriver(Driver):
         from .tx import TXWI_RATE_CCK_1MBPS, TXWI_RATE_OFDM_6MBPS, TXError, inject_80211_frame
         loop = asyncio.get_running_loop()
         async with self._tx_lock:   # mt76_tx queues on tx_pending; one tx_worker sends in order [SRC] tx.c:344, usb.c:853
-            if self.current_channel <= 14:
+            current_channel = self.current_channel
+            if current_channel is None:
+                raise BringUpError("MT7610U TX", "driver is not connected")
+            if current_channel <= 14:
                 rate = TXWI_RATE_CCK_1MBPS
             else:
                 rate = TXWI_RATE_OFDM_6MBPS

@@ -14,18 +14,19 @@ import threading
 import time
 from typing import Dict, List, Optional, Set
 
-from wifit3.chips.log_trace import TRACE   # registers Logger.trace + the level name
+from wifit3.chips.log_trace import TRACE   # registers the level name
 from wifit3.models import AccessPoint, Client, Handshake, HandshakeMessage, IdSource
 from wifit3.text import displayable_ssid
 from wifit3.dot11.eapol import AES_128_CMAC, HMAC_SHA1_AES, KEY_DESCRIPTOR_VERSION_MASK
 from wifit3.dot11.mac import mac_to_str
 from wifit3.dot11.parser import WlanFrameParser
 from wifit3.dot11.rsn import AKM_FT_PSK, AKM_PSK, AKM_PSK_SHA256
+from wifit3.dot11.sae import parse_sae_commit
 from wifit3.dot11.wsc import messages as WSC
 from wifit3.dot11.wsc.identity import apply_wsc_identity
 from wifit3.dot11.packet import (
     Packet, BeaconPacket, ProbeResponsePacket, EapolPacket, EapPacket, WepDataPacket, AssocRequestPacket,
-    AssocRespPacket, ProbeReqPacket, is_group_mac,
+    AssocRespPacket, AuthPacket, ProbeReqPacket, is_group_mac,
 )
 from wifit3.wlan.packet_stats import PacketStats
 from wifit3.wlan.wep_store import WepCaptureStore
@@ -66,6 +67,7 @@ class WlanSink:
     SIBLING_BIT_DIFF_MAX = 4
     SIGNAL_WINDOW_SIZE = 8
     ASSOC_RESPONSE_WINDOW_S = 0.1  # Max time gap between an Assoc Req & Assoc Resp
+    SAE_COMMITS_MAX = 8            # One is enough to recover the stream; the rest bound memory
 
     def __init__(self):
         self.access_points: Dict[str, AccessPoint] = {}
@@ -118,7 +120,7 @@ class WlanSink:
                            "deauth", "disassoc")
             or frame_type.startswith("mgmt_")
         ) and logger.isEnabledFor(TRACE):
-            logger.trace("%s", _fmt_frame("RXFRAME", frame_type, pkt.source, pkt.dest, bssid))
+            logger.log(TRACE, "%s", _fmt_frame("RXFRAME", frame_type, pkt.source, pkt.dest, bssid))
 
         if isinstance(pkt, ProbeReqPacket) and pkt.ssid:
             self.probed_ssids.add(pkt.ssid)
@@ -132,6 +134,7 @@ class WlanSink:
         self._on_wepdata_frame(pkt)
         self._track_client(pkt, card_id, timestamp)
         self._on_eapol_frame(pkt, timestamp)
+        self._on_sae_auth_frame(pkt)
         self._on_eap_frame(pkt)
 
     def record_signal(self, card_id: str, bssid: str, rssi: int) -> None:
@@ -222,8 +225,8 @@ class WlanSink:
             self._record_ap_signal(ap, card_id, rssi)
             self._recompute_siblings_for(bssid)
             if ssid:
-                logger.trace('[RXFRAME] %-9s New AP on Ch %s: %s ("%s")',
-                             "beacon", channel, bssid, ssid)
+                logger.log(TRACE, '[RXFRAME] %-9s New AP on Ch %s: %s ("%s")',
+                                  "beacon", channel, bssid, ssid)
         else:
             ap = self.access_points[bssid]
             old_channel = ap.channel
@@ -372,6 +375,24 @@ class WlanSink:
                 if timestamp - request_time <= self.ASSOC_RESPONSE_WINDOW_S:
                     self.decloak(ap, request_pkt.ssid, request_pkt.type, request_pkt.ssid_bytes, request_pkt.raw)
         return True
+
+    def _on_sae_auth_frame(self, pkt: Packet) -> None:
+        """Keep the AP's own group-19 SAE Commit: its scalar is the key, so a retransmit of the
+        same Commit collapses onto the one already stored."""
+        if not isinstance(pkt, AuthPacket):
+            return
+        ap = self.access_points.get(pkt.bssid)
+        if ap is None:
+            return
+        if pkt.source != pkt.bssid:
+            return
+        commit = parse_sae_commit(pkt)
+        if commit is None:
+            return
+        # The cap bounds what other clients' Commits can pile up; one we elicited is the whole point.
+        if len(ap.sae_commits) >= self.SAE_COMMITS_MAX and pkt.dest not in self.own_macs:
+            return
+        ap.sae_commits.setdefault(f"{commit.scalar:064x}", commit)
 
     def _on_eapol_frame(self, pkt: Packet, timestamp: float) -> bool:
         """Track the 4-way handshake / PMKID for a client on a known AP."""
@@ -659,8 +680,8 @@ class WlanSink:
             if parsed is None:
                 return
             if logger.isEnabledFor(TRACE):
-                logger.trace("%s", _fmt_frame("TXFRAME", parsed.type,
-                                              parsed.source, parsed.dest, parsed.bssid))
+                logger.log(TRACE, "%s", _fmt_frame("TXFRAME", parsed.type,
+                                                   parsed.source, parsed.dest, parsed.bssid))
             bssid = parsed.bssid
             if bssid and bssid not in ("Unknown", "ff:ff:ff:ff:ff:ff"):
                 self.packet_stats.record_tx(bssid, parsed.type == "deauth")

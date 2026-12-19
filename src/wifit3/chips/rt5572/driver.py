@@ -15,6 +15,7 @@ import usb.core
 import usb.util
 
 from wifit3.chips.driver import DeviceID, Driver, FakeMacSupport, ProgressCallback
+from wifit3.chips.log_trace import TRACE
 from wifit3.errors import BringUpError, SetChannelError, is_device_gone
 
 from .constants import (
@@ -24,6 +25,7 @@ from .constants import (
     TXWI_PHYMODE_CCK,
     TXWI_PHYMODE_OFDM,
 )
+from wifit3.dot11.packet import Packet
 from wifit3.dot11.parser import WlanFrameParser
 
 from .chan import (
@@ -64,7 +66,7 @@ class RT5572Driver(Driver):
         super().__init__()          # base owns the ACK tally (_ack_detect_on / _our_tx_macs / _ack_counts)
         self.dev = dev
         self.transport = RT5572Transport(dev)
-        self._rx_callback: Optional[Callable[[dict], None]] = None
+        self._rx_callback: Optional[Callable[[Packet], None]] = None
         self._on_lost: Optional[Callable[[Exception], None]] = None
         self._rx_reader: Optional[RxReaderThread] = None
         self._rx_usb_endpoint = 0
@@ -89,7 +91,7 @@ class RT5572Driver(Driver):
         self._xtal_40mhz: bool = False
         self._tx_seq: int = 0            # running 802.11 seq stamped into injected frames
 
-    def register_rx_callback(self, cb: Callable[[dict], None]) -> None:
+    def register_rx_callback(self, cb: Callable[[Packet], None]) -> None:
         self._rx_callback = cb
 
     def register_disconnect_callback(self, cb: Callable[[Exception], None]) -> None:
@@ -388,8 +390,8 @@ class RT5572Driver(Driver):
                 raise usb.core.USBError("device not present", errno=errno.ENODEV) from e
             logger.debug("rt5572 inject_frame USBError: %s", e)
             return
-        logger.trace("inject_frame: ch=%d len=%d txwi=%dB phymode=%d bulk-OUT accepted %d bytes",
-                     self.current_channel, len(frame_bytes), txwi_sz, phymode, sent)
+        logger.log(TRACE, "inject_frame: ch=%d len=%d txwi=%dB phymode=%d bulk-OUT accepted %d bytes",
+                          self.current_channel, len(frame_bytes), txwi_sz, phymode, sent)
 
     async def _enable_rx_acks(self) -> None:
         """No-op: the Ralink monitor RX filter (RX_FILTER_CFG=0x93, DROP_ACK + DROP_NOT_TO_ME

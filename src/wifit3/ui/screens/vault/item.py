@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from rich.markup import escape
 from textual import on
@@ -18,12 +18,15 @@ from textual.widgets.selection_list import Selection
 
 from wifit3.campaigns.campaign import Campaign
 from wifit3.crack.hc22000_format import Hc22000Line
-from wifit3.models import CaptureType, PersistedCapture
+from wifit3.models import HASHLINE_CAPTURE_TYPES, CaptureType, PersistedCapture
 from wifit3.persist.ap_state import ApState, DatedHashline, Key, PasswordStatus
 from wifit3.persist.pcap import FourWayHandshake
 from wifit3.ui.colors import KEY_CHIP_STYLE, PASSWORD_MISMATCH_COLOR
 from wifit3.ui.screens.vault.breakpoints import NARROW, SHORT, TALL, TINY, WIDE
 from wifit3.ui.screens.vault.handshakes import UncrackedHandshakeList, captures_count_markup, handshake_prompt
+from wifit3.ui.screens.vault.sae_commits import (
+    SaeCommitList, sae_commit_prompt, sae_commits_count_markup,
+)
 from wifit3.ui.screens.vault.hashlines import (CrackerButton, UncrackedHashlineList, exhausted_count_text,
                                                hashline_groups, hashline_prompt, hashlines_count_markup,
                                                selected_count_text)
@@ -31,6 +34,9 @@ from wifit3.ui.screens.vault.key_row import KEY_KINDS, KeyRow, key_text
 from wifit3.ui.screens.vault.rows import date_text
 from wifit3.ui.vault.tools_ui import UI_TOOLS
 from wifit3.vault.tools.base import VaultTool
+
+if TYPE_CHECKING:
+    from wifit3.ui.app import WifiteApp
 
 
 _STATUS_COLOR = {
@@ -110,6 +116,8 @@ class _SsidLine(Horizontal):
 class _ApStatePanel(VerticalGroup):
     """One AP's status, SSIDs, keys and uncracked hashlines."""
 
+    app: "WifiteApp"
+
     SCOPED_CSS = False
     DEFAULT_CSS = f"""
     _ApStatePanel {{ height: auto; max-width: 81; }}
@@ -168,12 +176,18 @@ class _ApStatePanel(VerticalGroup):
         self._uncracked_count_label = Label("")
         self._uncracked_list = UncrackedHashlineList(classes="uncracked")
         self._selected_count_label = Label("", classes="selected-count")
-        self._cracker_buttons = [CrackerButton(tool) for tool in self.app.vault.manager.tools.values()]
+        self._cracker_buttons = [CrackerButton(tool) for tool in self.app.vault.manager.tools.values()
+                                 if tool.capture_types & HASHLINE_CAPTURE_TYPES]
         self._handshake_section = VerticalGroup(classes="uncracked-section")
         self._handshake_count_label = Label("")
         self._handshake_list = UncrackedHandshakeList(classes="uncracked")
         self._dwpa_button = Button("DWPA", "primary", classes="tool-btn", disabled=True,
                                    tooltip="Not implemented yet; work in progress")
+        self._sae_section = VerticalGroup(classes="uncracked-section")
+        self._sae_count_label = Label("")
+        self._sae_list = SaeCommitList(classes="uncracked")
+        self._sae_buttons = [CrackerButton(tool) for tool in self.app.vault.manager.tools.values()
+                             if CaptureType.SAE in tool.capture_types]
 
     async def show(self, state: ApState, handshakes: tuple[FourWayHandshake, ...],
                    expanded_key_ids: frozenset[tuple[CaptureType, str]],
@@ -202,6 +216,7 @@ class _ApStatePanel(VerticalGroup):
                 self._no_crackable_label.update(_no_crackable_text(files))
             self._show_uncracked(state, show_client, show_ssid, unticked_hashline_ids)
             self._show_handshakes(state, handshakes, show_ssid)
+            self._show_sae_commits(state)
         focused = self.screen.focused
         if focused is not None and self in focused.ancestors and focused not in self.screen.focus_chain:
             focused.blur()
@@ -302,6 +317,14 @@ class _ApStatePanel(VerticalGroup):
             yield self._handshake_list
             with Horizontal(classes="tools"):
                 yield self._dwpa_button
+        with self._sae_section:
+            yield Rule(classes="uncracked-rule")
+            with Horizontal(classes="section-line"):
+                yield Label("UNCRACKED SAE COMMITS", classes="section")
+                yield self._sae_count_label
+            yield self._sae_list
+            with Horizontal(classes="tools"):
+                yield from self._sae_buttons
 
     def _show_uncracked(self, state: ApState, show_client: bool, show_ssid: bool,
                         unticked_hashline_ids: frozenset[str]) -> None:
@@ -312,7 +335,7 @@ class _ApStatePanel(VerticalGroup):
             Content.from_markup(hashlines_count_markup(len(uncracked), len(state.hashlines))))
         groups = hashline_groups(uncracked)
         ticked = [not all(h.id in unticked_hashline_ids for h in group) for group in groups]
-        exhausted_counts = [exhausted_count_text(group, exhausted) for group in groups]
+        exhausted_counts = [exhausted_count_text([h.id for h in group], exhausted) for group in groups]
         exhausted_width = max(map(len, exhausted_counts), default=0)
         self._uncracked_list.show(
             [Selection(hashline_prompt(group, show_client, show_ssid, count, exhausted_width), group, is_ticked)
@@ -335,6 +358,18 @@ class _ApStatePanel(VerticalGroup):
         self._handshake_list.show(uncracked, [handshake_prompt(h, show_client, show_ssid, label_width)
                                               for h in uncracked])
 
+    def _show_sae_commits(self, state: ApState) -> None:
+        commits = state.uncracked_sae_commits
+        self._sae_section.display = bool(commits)
+        self._sae_count_label.update(Content.from_markup(sae_commits_count_markup(len(commits),
+                                                                                  len(state.sae_commits))))
+        show_client = len({c.client_mac for c in commits}) > 1
+        exhausted = state.exhausted_wordlists
+        exhausted_counts = [exhausted_count_text([c.capture_id], exhausted) for c in commits]
+        exhausted_width = max(map(len, exhausted_counts), default=0)
+        self._sae_list.show(commits, [sae_commit_prompt(c, show_client, count, exhausted_width)
+                                      for c, count in zip(commits, exhausted_counts)], exhausted)
+
     def _show_selected_count(self, selected: list[Hc22000Line]) -> None:
         self._selected_count_label.update(selected_count_text(len(selected)))
         for button in self._cracker_buttons:
@@ -351,7 +386,10 @@ class _ApStatePanel(VerticalGroup):
     @on(Button.Pressed)
     def _button_pressed(self, event: Button.Pressed) -> None:
         if isinstance(event.button, CrackerButton):
-            self._launch_tool(event.button.tool)
+            if CaptureType.SAE in event.button.tool.capture_types:
+                self._launch_sae_tool(event.button.tool)
+            else:
+                self._launch_tool(event.button.tool)
         elif event.button is self._dwpa_button:
             self._upload_to_dwpa()
         elif event.button is self.add_key_button:
@@ -388,10 +426,32 @@ class _ApStatePanel(VerticalGroup):
             self.notify(f"Queued job: {job_id}")
 
         self.app.push_screen(UI_TOOLS[tool.name](bssid=state.bssid, probed_ssids=self.app.vault.probed_ssids(),
-                                                 hashlines=selected), _on_config)
+                                                 hashlines=selected,
+                                                 capture_ids=[h.id for h in selected]), _on_config)
+
+    def _launch_sae_tool(self, tool: VaultTool) -> None:
+        """Queue ``tool`` against the highlighted SAE Commit: the job is filed under that file,
+        and carries no hashlines."""
+        state = self._state
+        commit = self._sae_list.highlighted_commit()
+        if state is None or commit is None:
+            return
+
+        def _on_config(config: dict | None) -> None:
+            if not config:
+                return
+            job_id = self.app.vault.manager.submit_job(
+                tool.name, commit.capture, self.app.vault.add_probed_ssids(config), hashlines=[])
+            self.notify(f"Queued job: {job_id}")
+
+        self.app.push_screen(UI_TOOLS[tool.name](bssid=state.bssid,
+                                                 probed_ssids=self.app.vault.probed_ssids(),
+                                                 capture_ids=[commit.capture_id]), _on_config)
 
 
 class VaultItemView(Vertical):
+    app: "WifiteApp"
+
     DEFAULT_CSS = """
     VaultItemView {
         width: 1fr;

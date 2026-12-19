@@ -90,11 +90,11 @@ class WpsM1Probe(BaseApProbe):
 
     async def probe(self, array: WlanArray, ap: AccessPoint) -> ProbeResult:
         bssid_bytes = str_to_mac(ap.bssid.lower())
-        lease = array.lease(channel=ap.channel, fake_mac=True, bssid=bssid_bytes)
+        lease = array.lease(channel=ap.channel, bssid=bssid_bytes)
         await lease.acquire()
         await asyncio.sleep(0.1)
         iface = lease.iface
-        our_mac = str_to_mac(lease.active_monitor_mac)
+        our_mac = lease.active_monitor_mac
 
         assoc = Association(
             iface, ap.bssid.lower(), ap.ssid_bytes or b"", ap, our_mac=our_mac,
