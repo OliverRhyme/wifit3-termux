@@ -1,5 +1,5 @@
 """An SAE Commit under captures/ as JSON: the captured frame, plus the LFSR state, mask and PWE
-once the 2^32 state search has recovered them."""
+recovered from it."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from wifit3.dot11.sae import GROUP_P256, PweMethod
+from wifit3.dot11.mac import str_to_mac
+from wifit3.dot11.sae import SaeGroup, SaeCommitStatus
 from wifit3.persist.common import bssid_to_colon
 from wifit3.persist.config import Config
 from wifit3.persist.save import SaveResult, existing_captures, fresh_path
@@ -25,7 +26,7 @@ class SaeCapture:
     ssid: Optional[str]
     ssid_bytes: Optional[bytes]
     client_mac: str
-    method: PweMethod
+    method: SaeCommitStatus
     group: int
     captured_at: int
     scalar: int
@@ -46,8 +47,34 @@ def _optional_int(value: Optional[str]) -> Optional[int]:
     return None if value is None else int(value, 16)
 
 
+def hc49800_line(pwe_x: int, ap_mac: bytes, client_mac: bytes, ssid_bytes: bytes) -> str:
+    """The SAE*01 hashcat line of a hunting-and-pecking group-19 PWE; b"" for a hidden SSID."""
+    return f"SAE*01*{pwe_x:0{_HEX_LENGTH}x}*{ap_mac.hex()}*{client_mac.hex()}*{ssid_bytes.hex()}"
+
+
+def hc51200_line(pt_x: int, ap_mac: bytes, client_mac: bytes, ssid_bytes: bytes,
+                 password_identifier: bytes) -> str:
+    """The SAE*02 hashcat line of a hash-to-element group-19 PT; password_identifier is b"" when absent."""
+    return (f"SAE*02*{pt_x:0{_HEX_LENGTH}x}*{ap_mac.hex()}*{client_mac.hex()}*{ssid_bytes.hex()}"
+            f"*{password_identifier.hex()}")
+
+
+def hc49800_path(sae_path: Path) -> Path:
+    """The .hc49800 beside a Commit's _sae.json, with the same name."""
+    return sae_path.with_name(sae_path.name.removesuffix(SAE_SUFFIX) + ".hc49800")
+
+
+def write_hc49800(capture: SaeCapture, sae_path: Path) -> None:
+    """Write or overwrite the .hc49800 of a hunting-and-pecking Commit with a recovered PWE; nothing for others."""
+    if capture.method != SaeCommitStatus.HUNT_AND_PECK or capture.pwe_x is None:
+        return
+    line = hc49800_line(capture.pwe_x, str_to_mac(capture.bssid), str_to_mac(capture.client_mac),
+                        capture.ssid_bytes or b"")
+    hc49800_path(sae_path).write_text(f"{line}\n", encoding="utf-8", newline="\n")
+
+
 def write_sae_capture(capture: SaeCapture, path: Path) -> None:
-    """Write or overwrite ``path``: both for a new capture and to store a recovered PWE."""
+    """Write or overwrite ``path``, for a new capture or to store a recovered PWE, and its .hc49800."""
     document = {
         "bssid": capture.bssid,
         "ssid": capture.ssid,
@@ -65,6 +92,7 @@ def write_sae_capture(capture: SaeCapture, path: Path) -> None:
         "pwe_y": None if capture.pwe_y is None else f"{capture.pwe_y:0{_HEX_LENGTH}x}",
     }
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    write_hc49800(capture, path)
 
 
 def read_sae_capture(path: Path) -> Optional[SaeCapture]:
@@ -80,8 +108,8 @@ def read_sae_capture(path: Path) -> Optional[SaeCapture]:
             ssid=document.get("ssid"),
             ssid_bytes=None if stored_ssid_bytes is None else bytes.fromhex(stored_ssid_bytes),
             client_mac=document["client_mac"],
-            method=PweMethod(int(document["status"])),
-            group=int(document.get("group", GROUP_P256)),
+            method=SaeCommitStatus(int(document["status"])),
+            group=int(document.get("group", SaeGroup.P256)),
             captured_at=int(document.get("captured_at", 0)),
             scalar=int(document["scalar"], 16),
             element_x=int(document["element_x"], 16),

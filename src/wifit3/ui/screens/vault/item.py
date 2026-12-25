@@ -13,7 +13,7 @@ from textual.content import Content
 from textual.events import Resize
 from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import Button, Label, Rule, SelectionList, Static
+from textual.widgets import Button, Label, OptionList, Rule, SelectionList, Static
 from textual.widgets.selection_list import Selection
 
 from wifit3.campaigns.campaign import Campaign
@@ -22,10 +22,11 @@ from wifit3.models import HASHLINE_CAPTURE_TYPES, CaptureType, PersistedCapture
 from wifit3.persist.ap_state import ApState, DatedHashline, Key, PasswordStatus
 from wifit3.persist.pcap import FourWayHandshake
 from wifit3.ui.colors import KEY_CHIP_STYLE, PASSWORD_MISMATCH_COLOR
+from wifit3.ui.encryption_format import sae_commit_status_label
 from wifit3.ui.screens.vault.breakpoints import NARROW, SHORT, TALL, TINY, WIDE
 from wifit3.ui.screens.vault.handshakes import UncrackedHandshakeList, captures_count_markup, handshake_prompt
 from wifit3.ui.screens.vault.sae_commits import (
-    SaeCommitList, sae_commit_prompt, sae_commits_count_markup,
+    SaeCommitList, is_crackable, pwe_tooltip, sae_commit_prompt, sae_commits_count_markup,
 )
 from wifit3.ui.screens.vault.hashlines import (CrackerButton, UncrackedHashlineList, exhausted_count_text,
                                                hashline_groups, hashline_prompt, hashlines_count_markup,
@@ -186,6 +187,7 @@ class _ApStatePanel(VerticalGroup):
         self._sae_section = VerticalGroup(classes="uncracked-section")
         self._sae_count_label = Label("")
         self._sae_list = SaeCommitList(classes="uncracked")
+        self._check_button = Button("check", "primary", classes="tool-btn")
         self._sae_buttons = [CrackerButton(tool) for tool in self.app.vault.manager.tools.values()
                              if CaptureType.SAE in tool.capture_types]
 
@@ -324,6 +326,7 @@ class _ApStatePanel(VerticalGroup):
                 yield self._sae_count_label
             yield self._sae_list
             with Horizontal(classes="tools"):
+                yield self._check_button
                 yield from self._sae_buttons
 
     def _show_uncracked(self, state: ApState, show_client: bool, show_ssid: bool,
@@ -367,8 +370,23 @@ class _ApStatePanel(VerticalGroup):
         exhausted = state.exhausted_wordlists
         exhausted_counts = [exhausted_count_text([c.capture_id], exhausted) for c in commits]
         exhausted_width = max(map(len, exhausted_counts), default=0)
-        self._sae_list.show(commits, [sae_commit_prompt(c, show_client, count, exhausted_width)
+        algorithm_width = max((len(sae_commit_status_label(c.method)) for c in commits), default=0)
+        self._sae_list.show(commits, [sae_commit_prompt(c, show_client, count, exhausted_width, algorithm_width)
                                       for c, count in zip(commits, exhausted_counts)], exhausted)
+        self._show_sae_buttons()
+
+    def _show_sae_buttons(self) -> None:
+        """SAE Crack only for a crackable highlighted Commit; check only for an old one not yet checked."""
+        commit = self._sae_list.highlighted_commit()
+        crackable = commit is not None and is_crackable(commit)
+        for button in self._sae_buttons:
+            button.disabled = not crackable
+            if commit is not None and not crackable:
+                button.tooltip = pwe_tooltip(commit)
+            else:
+                button.tooltip = None
+        self._check_button.display = (commit is not None and commit.target is None
+                                      and not commit.state_search_failed)
 
     def _show_selected_count(self, selected: list[Hc22000Line]) -> None:
         self._selected_count_label.update(selected_count_text(len(selected)))
@@ -383,6 +401,11 @@ class _ApStatePanel(VerticalGroup):
         if event.selection_list is self._uncracked_list:
             self._show_selected_count([h.line for h in self._selected_hashlines()])
 
+    @on(OptionList.OptionHighlighted)
+    def _option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_list is self._sae_list:
+            self._show_sae_buttons()
+
     @on(Button.Pressed)
     def _button_pressed(self, event: Button.Pressed) -> None:
         if isinstance(event.button, CrackerButton):
@@ -390,6 +413,8 @@ class _ApStatePanel(VerticalGroup):
                 self._launch_sae_tool(event.button.tool)
             else:
                 self._launch_tool(event.button.tool)
+        elif event.button is self._check_button:
+            self._check_sae_commit()
         elif event.button is self._dwpa_button:
             self._upload_to_dwpa()
         elif event.button is self.add_key_button:
@@ -428,6 +453,18 @@ class _ApStatePanel(VerticalGroup):
         self.app.push_screen(UI_TOOLS[tool.name](bssid=state.bssid, probed_ssids=self.app.vault.probed_ssids(),
                                                  hashlines=selected,
                                                  capture_ids=[h.id for h in selected]), _on_config)
+
+    def _check_sae_commit(self) -> None:
+        """Recover the highlighted old Commit's PWE (~0.3 s); the Vault reload repaints its row."""
+        commit = self._sae_list.highlighted_commit()
+        if commit is None:
+            return
+        name = escape(commit.capture.ssid or commit.capture.bssid)
+        if self.app.vault.recover_sae_pwe(commit.capture):
+            self.notify(f"[bold]{name}[/bold]: recovered crackable hash (PWE)", title="Crackable SAE Commit")
+        else:
+            self.notify(f"[bold]{name}[/bold]: not vulnerable to [italic]SAEnguine[/italic]",
+                        title="SAE Commit not crackable", severity="warning")
 
     def _launch_sae_tool(self, tool: VaultTool) -> None:
         """Queue ``tool`` against the highlighted SAE Commit: the job is filed under that file,

@@ -1,11 +1,16 @@
 from pathlib import Path
 from typing import Optional
 
-from wifit3.dot11.sae import PweMethod
+import pytest
+
+from wifit3.dot11.sae import SaeCommitStatus
 from wifit3.persist.config import Config
 from wifit3.persist.sae_capture import (
     SAE_SUFFIX,
     SaeCapture,
+    hc49800_line,
+    hc49800_path,
+    hc51200_line,
     read_sae_capture,
     save_sae_capture,
     write_sae_capture,
@@ -19,11 +24,12 @@ _ELEMENT_Y = 0xdeadbeef00000000000000000000000000000000000000000000000000000001
 
 
 def _capture(ssid: Optional[str] = "example", ssid_bytes: Optional[bytes] = b"example",
+             method: SaeCommitStatus = SaeCommitStatus.HASH_TO_ELEMENT,
              captured_at: int = 1765900000, scalar: int = _SCALAR,
              lfsr_state: Optional[int] = None, mask: Optional[int] = None,
              pwe_x: Optional[int] = None, pwe_y: Optional[int] = None) -> SaeCapture:
     return SaeCapture(bssid=_BSSID, ssid=ssid, ssid_bytes=ssid_bytes, client_mac=_CLIENT,
-                      method=PweMethod.HASH_TO_ELEMENT, group=19, captured_at=captured_at,
+                      method=method, group=19, captured_at=captured_at,
                       scalar=scalar, element_x=_ELEMENT_X, element_y=_ELEMENT_Y,
                       lfsr_state=lfsr_state, mask=mask, pwe_x=pwe_x, pwe_y=pwe_y)
 
@@ -39,6 +45,54 @@ def test_sae_capture_round_trips_a_recovered_pwe(tmp_path: Path):
     recovered = _capture(lfsr_state=0x1e1bb039, mask=_SCALAR, pwe_x=_ELEMENT_X, pwe_y=_ELEMENT_Y)
     write_sae_capture(recovered, path)
     assert read_sae_capture(path) == recovered
+
+
+def test_hc49800_line_of_a_hunting_and_pecking_pwe():
+    assert hc49800_line(_ELEMENT_X, bytes.fromhex("020000000001"), bytes.fromhex("020000000002"), b"example") == (
+        "SAE*01*00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff"
+        "*020000000001*020000000002*6578616d706c65")
+
+
+def test_writing_a_hunting_and_pecking_commit_with_its_pwe_writes_its_hc49800(tmp_path: Path):
+    path = tmp_path / f"example_02-00-00-00-00-01_1765900000{SAE_SUFFIX}"
+    capture = _capture(method=SaeCommitStatus.HUNT_AND_PECK, pwe_x=_ELEMENT_X, pwe_y=_ELEMENT_Y)
+    write_sae_capture(capture, path)
+    write_sae_capture(capture, path)
+    hashcat_path = tmp_path / "example_02-00-00-00-00-01_1765900000.hc49800"
+    assert hc49800_path(path) == hashcat_path
+    assert hashcat_path.read_bytes() == (
+        b"SAE*01*00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff"
+        b"*020000000001*020000000002*6578616d706c65\n")
+
+
+@pytest.mark.parametrize("method, pwe_x", [
+    (SaeCommitStatus.HUNT_AND_PECK, None),
+    (SaeCommitStatus.HASH_TO_ELEMENT, _ELEMENT_X),
+    (SaeCommitStatus.HASH_TO_ELEMENT_PUBLIC_KEY, _ELEMENT_X),
+])
+def test_a_commit_without_a_pwe_or_not_hunting_and_pecking_gets_no_hc49800(
+        tmp_path: Path, method: SaeCommitStatus, pwe_x: Optional[int]):
+    path = tmp_path / f"example{SAE_SUFFIX}"
+    write_sae_capture(_capture(method=method, pwe_x=pwe_x), path)
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_a_hidden_ssid_leaves_the_hc49800_essid_field_empty():
+    line = hc49800_line(_ELEMENT_X, bytes.fromhex("020000000001"), bytes.fromhex("020000000002"), b"")
+    assert line.endswith("*020000000001*020000000002*")
+
+
+def test_hc51200_line_of_a_hash_to_element_pt():
+    assert hc51200_line(_ELEMENT_X, bytes.fromhex("020000000001"), bytes.fromhex("020000000002"), b"example",
+                        b"") == (
+        "SAE*02*00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff"
+        "*020000000001*020000000002*6578616d706c65*")
+
+
+def test_hc51200_line_ends_with_the_password_identifier():
+    line = hc51200_line(_ELEMENT_X, bytes.fromhex("020000000001"), bytes.fromhex("020000000002"), b"example",
+                        b"alice")
+    assert line.endswith("*6578616d706c65*616c696365")
 
 
 def test_sae_capture_keeps_an_ssid_that_is_not_utf8(tmp_path: Path):
